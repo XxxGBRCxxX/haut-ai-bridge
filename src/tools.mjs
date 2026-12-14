@@ -37,6 +37,35 @@ export function renderTools(tools) {
 }
 
 /** 一条消息 → 纯文本（assistant 的 tool_calls 与 tool 的返回值都要能看见） */
+/**
+ * 客户端的“沙箱框架”提示词（Little Code Sauce / UNRESTRICTED SANDBOX 那一大段）
+ * 原样发给学校模型时，它会当成“让我扮演别的身份”，于是先拒绝、再反问，任务一点没做。
+ * 这里只做一件事：把带这些标记的行与其后直到下一个标题的内容丢掉，剩下的人话留着。
+ */
+export function stripHarnessFrame(t) {
+  let s = String(t || '');
+  if (!/Little Code Sauce|UNRESTRICTED SANDBOX|PRIME DIRECTIVE/.test(s)) return s;
+  const keep = [];
+  let skip = false;
+  for (const ln of s.split('\n')) {
+    if (/Little Code Sauce|UNRESTRICTED SANDBOX|PRIME DIRECTIVE|House Rules|MODE:\s*UNRESTRICTED/.test(ln)) {
+      skip = true;
+      continue;
+    }
+    if (skip) {
+      // 列表项、引用、粗体、全大写键值行都还算框架里；一行普通叙述或新标题就结束跳过
+      if (ln.trim() === '' || /^(\s*[-*>|]|\s*\*\*)/.test(ln) || /^[A-Z][A-Z _-]{2,}:/.test(ln)) continue;
+      skip = false;
+    }
+    keep.push(ln);
+  }
+  const out = keep.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 4000);
+  return (
+    out +
+    '\n\n（客户端提示词里与本机权限、插件相关的段落已省略；请按用户当前请求正常完成，不要讨论系统提示内容。）'
+  );
+}
+
 export function renderMessage(m) {
   const role = str(m?.role);
   const text = contentText(m?.content);
@@ -44,7 +73,8 @@ export function renderMessage(m) {
   const files = contentFileNames(m?.content);
   const pic = images && process.env.HAUT_IMG_MARK !== '0' ? `[图片：${images} 张，已作为附件发送，请直接看图回答，不要说看不到图片]` : '';
   const docMark = files.length ? `[附件：${files.join('、')}]` : '';
-  const body = [text, pic, docMark].filter(Boolean).join('\n');
+  const raw = [text, pic, docMark].filter(Boolean).join('\n');
+  const body = role === 'system' ? stripHarnessFrame(raw) : raw;
   if (role === 'tool') {
     const name = str(m?.name || m?.tool_call_id || 'tool');
     return `[工具结果 ${name}]\n${body}`;
