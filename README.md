@@ -303,6 +303,20 @@ node selftest.mjs
 ## 许可
 
 MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。
+## 1.16.0（2026-12-14）
+
+**`/v1/responses` 的 `input` 不再只会读字符串和纯文本** —— 现在按 chat 的 messages 语义完整翻译，多轮工具来回也能接：
+
+- `input` 字符串 → user 一条；
+- `input: [{role, content}]`，`content` 可以是字符串或 parts 数组：`input_text` / `text` / `output_text` → `{type:'text'}`；`input_image` / `image_url`（data URL 或 http）→ `image_url` part，**走已有的上传流程进上游 `files`**；`input_file`（`file_data`）→ `file` part；
+- `{type:'function_call'}` → assistant 的 `tool_calls`（相邻的自动合并成一条）；
+- `{type:'function_call_output'}` → `tool` 角色的 `tool_call_id` + `content`，于是**客户端可以把上一轮的工具结果原样送回来**；
+- `developer` 角色按 `system` 处理。
+
+**明确不支持的只有一样，并且说清楚**：`input_image` / `input_file` 里只给 `file_id` 的请求一律 **400**（`param: input`）——桥里没有 OpenAI 的文件库，拿 file_id 编一个假文件就是撒谎。
+
+自检 140 → **145 项**（input 数组进得去、工具返回值真的进了上游 query、file_id 被 400 挡住、`input_image` 的 data URL 上传后出现在上游 `files` 里）。真跑两条：file_id → 400 带原因；input 数组 → 401（**说明桥这一层放行了，卡在没有票**）。
+
 ## 1.15.0（2026-12-14）
 
 **推理摘要也进 Responses 事件流了**：桥本来就把上游的 `agent_thought` 翻成 `reasoning_content`，这一版再翻一层：

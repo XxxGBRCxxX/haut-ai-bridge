@@ -1094,6 +1094,59 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, context_length: 32000, max_output_tokens: 2048, compat: COMPAT });
     }
+// Responses 的 input 数组 → chat 的 messages（文本 / 图片 / 文件 / 工具来回）
+// 不认识的部分一个都不编：直接 400 说清是什么没支持。
+function responsesInputToMessages(inp, instructions) {
+  const msgs = [];
+  const sys = typeof instructions === 'string' ? instructions.trim() : '';
+  if (sys) msgs.push({ role: 'system', content: sys });
+  const push = (m) => {
+    const last = msgs[msgs.length - 1];
+    if (m.role === 'assistant' && m.tool_calls && last && last.role === 'assistant' && last.tool_calls) {
+      last.tool_calls = last.tool_calls.concat(m.tool_calls);
+      return;
+    }
+    msgs.push(m);
+  };
+  const partsOf = (content) => {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    const out = [];
+    for (const c of content) {
+      if (typeof c === 'string') { out.push({ type: 'text', text: c }); continue; }
+      const t = String((c && c.type) || '');
+      if (t === 'input_text' || t === 'text' || t === 'output_text') {
+        const txt = String((c && (c.text != null ? c.text : c.content)) || '');
+        if (txt) out.push({ type: 'text', text: txt });
+      } else if (t === 'input_image' || t === 'image_url') {
+        const u = typeof c.image_url === 'string' ? c.image_url : ((c.image_url && c.image_url.url) || c.url || '');
+        if (u) out.push({ type: 'image_url', image_url: { url: u } });
+      } else if (t === 'input_file') {
+        out.push({ type: 'file', file: { filename: (c && c.filename) || 'file', file_data: (c && (c.file_data || c.file_url)) || '' } });
+      }
+    }
+    return out.length ? out : '';
+  };
+  if (typeof inp === 'string') { msgs.push({ role: 'user', content: inp }); return msgs; }
+  if (!Array.isArray(inp)) return msgs;
+  for (const item of inp) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.type === 'function_call') {
+      push({ role: 'assistant', content: '', tool_calls: [{ id: item.call_id || item.id || 'call_x', type: 'function', function: { name: item.name || '', arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {}) } }] });
+      continue;
+    }
+    if (item.type === 'function_call_output') {
+      push({ role: 'tool', tool_call_id: item.call_id || item.id || '', content: typeof item.output === 'string' ? item.output : JSON.stringify(item.output == null ? '' : item.output) });
+      continue;
+    }
+    const role = item.role === 'developer' ? 'system' : (item.role || 'user');
+    const content = partsOf(item.content);
+    if (typeof content === 'string' ? content : content.length) push({ role, content });
+    else if (item.content == null && item.text) push({ role, content: String(item.text) });
+  }
+  return msgs;
+}
+
     // 新版 Responses API：只做最小可用的一层（文本 + 工具垫片复用 chat），不装成 OpenAI 全集
     if (p === '/v1/responses' && req.method === 'POST') {
       if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {
@@ -1107,22 +1160,14 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         return json(res, 400, { error: { message: '请求体不是 JSON：' + e.message, type: 'invalid_request_error' } });
       }
-      const msgs = [];
-      if (typeof b.instructions === 'string' && b.instructions.trim()) msgs.push({ role: 'system', content: b.instructions });
-      const inp = b.input;
-      if (typeof inp === 'string') {
-        msgs.push({ role: 'user', content: inp });
-      } else if (Array.isArray(inp)) {
-        for (const item of inp) {
-          const role = item && item.role === 'developer' ? 'system' : (item && item.role) || 'user';
-          let text = '';
-          if (typeof item?.content === 'string') text = item.content;
-          else if (Array.isArray(item?.content)) {
-            text = item.content.map((c) => (typeof c === 'string' ? c : c?.text || '')).join('');
-          }
-          if (text) msgs.push({ role, content: text });
-        }
+      // 先用图片/文件里「只有 file_id」的那类挡下来：桥没有 OpenAI 的文件库，硬发就是撒谎
+      const fileIdOnly = (Array.isArray(b.input) ? b.input : []).some(
+        (it) => Array.isArray(it && it.content) && it.content.some((c) => c && (c.type === 'input_image' || c.type === 'input_file') && c.file_id && !(c.image_url || c.file_data || c.file_url)),
+      );
+      if (fileIdOnly) {
+        return json(res, 400, { error: { message: 'input_image / input_file 的 file_id 不支持：桥里没有 OpenAI 的文件库，请改成 data URL 或 http 图片地址 / 直接给 file_data', type: 'invalid_request_error', param: 'input' } });
       }
+      const msgs = responsesInputToMessages(b.input, b.instructions);
       if (!msgs.length) {
         return json(res, 400, { error: { message: 'input 是空的：给字符串或 [{role, content}]', type: 'invalid_request_error', param: 'input' } });
       }

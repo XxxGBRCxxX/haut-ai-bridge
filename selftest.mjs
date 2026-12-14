@@ -862,6 +862,41 @@ const B = `http://127.0.0.1:${APP}`;
   ok(evs.at(-1).obj.response.usage.output_tokens === 5, 'usage 从 message_end 里取到了', String(evs.at(-1).obj.response.usage.output_tokens));
 }
 
+
+// 30) responses 的 input 数组：文本 part + 工具来回
+const rpost = async (payload) => {
+  const r = await fetch(B + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  const text = await r.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {}
+  return { status: r.status, body, text };
+};
+{
+  const r = await rpost({
+    model: 'haut-ai',
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: '先看看目录' }] },
+      { type: 'function_call', name: 'file_list', arguments: '{"path":"/tmp"}', call_id: 'call_1' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'RESULT-42' },
+    ],
+  });
+  ok(r.status === 200 && r.body && r.body.object === 'response', 'input 数组能进（不 400）', String(r.status) + ' ' + (r.body?.error?.message || '').slice(0, 40));
+  const last = bodies.at(-1).body.query || '';
+  ok(last.includes('RESULT-42'), '工具返回值进了上游的 query', JSON.stringify(last.slice(0, 80)));
+}
+// 31) file_id 没有文件库：必须 400 说清楚
+{
+  const r = await rpost({ model: 'haut-ai', input: [{ role: 'user', content: [{ type: 'input_image', file_id: 'file-abc' }] }] });
+  ok(r.status === 400 && /file_id/.test(r.body?.error?.message || ''), 'file_id 被 400 挡住并说明原因', String(r.status) + ' ' + (r.body?.error?.message || '').slice(0, 40));
+}
+// 32) input_image（data URL）走上传这条路
+{
+  const png = 'data:image/png;base64,' + Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
+  const r = await rpost({ model: 'haut-ai', input: [{ role: 'user', content: [{ type: 'input_text', text: '看图' }, { type: 'input_image', image_url: png }] }] });
+  ok(r.body && r.body.object === 'response', 'input_image 能过（200 + response 对象）', String(r.status));
+  const last = bodies.at(-1).body;
+  ok(Array.isArray(last.files) && last.files.length === 1, '图片上传后进了上游的 files', JSON.stringify(last.files));
+}
 proc.kill();
 mock.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
