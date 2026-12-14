@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
 import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens } from './src/tools.mjs';
+import { cacheKey, hashKey, TtlLru, cacheable, prefixStats } from './src/cache.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
@@ -46,6 +47,7 @@ let TOOLS_WARNED = false; // tools 提示只打一次：文本协议垫片在工
 // ------------------------------------------------------------------ 日志
 const LOGS = [];
 const MAX_QUERY = Number(process.env.HAUT_MAX_QUERY || 32000);
+const CACHE = new TtlLru({ ttlMs: Number(process.env.HAUT_CACHE_TTL_MS || 600000), max: Number(process.env.HAUT_CACHE_MAX || 128) });
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0 };
 const MAX_LOG = 500;
 function log(level, msg) {
@@ -252,7 +254,59 @@ async function handleChat(req, res) {
   const online = !!(body.online ?? body.web_search ?? false);
 
   const t0 = Date.now();
-  log('info', `chat → ${query.length} 字${wantStream ? '（流式）' : ''}`);
+  // 前缀复用记账：同一会话里上一次发了什么、这一次真正新发多少
+  // 账要算「省掉多少重发」：会话续接时只发新的一句，对比「把整段历史再发一遍」的字数
+  let ps;
+  if (useTools) {
+    ps = prefixStats(st.lastQuery, query); // 无会话续接，只能算真正的前缀命中
+  } else {
+    const statelessChars = (Array.isArray(body.messages) ? body.messages : []).reduce(
+      (a, m) => a + String(m?.content || '').length,
+      0,
+    );
+    const saved = Math.max(0, statelessChars - query.length);
+    ps = { matched: saved, fresh: query.length, ratio: statelessChars ? saved / statelessChars : 0 };
+  }
+  st.lastQuery = query;
+  stats.prefixMatched = (stats.prefixMatched || 0) + ps.matched;
+  stats.prefixFresh = (stats.prefixFresh || 0) + ps.fresh;
+  log('info', `chat → ${query.length} 字${wantStream ? '（流式）' : ''}${ps.matched ? `，与上次同前缀 ${ps.matched} 字（${Math.round(ps.ratio * 100)}%）` : ''}`);
+
+  // 本地回答缓存：只缓存「没有工具 + 温度 ≤ 0.3」的问法；命中就不打上游
+  const cKey = hashKey(cacheKey({ model: body.model || MODEL_ID, messages: body.messages, tools, temperature: body.temperature }) + '|' + (st.conversationId || ''));
+  const mayCache = cacheable({ tools, temperature: body.temperature, stream: wantStream });
+  if (mayCache) {
+    const hitCached = CACHE.get(cKey);
+    if (hitCached) {
+      const pt = estimateTokens(query);
+      log('info', `本地缓存命中（省掉一次上游调用，约 ${pt} tok）`);
+      stats.cacheHits = (stats.cacheHits || 0) + 1;
+      const usageHit = {
+        prompt_tokens: pt,
+        completion_tokens: estimateTokens(hitCached.answer || ''),
+        total_tokens: pt + estimateTokens(hitCached.answer || ''),
+        prompt_tokens_details: { cached_tokens: pt },
+        estimated: true,
+        cached: true,
+      };
+      const done = {
+        id: 'chatcmpl-' + Math.random().toString(36).slice(2, 8),
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: MODEL_ID,
+        choices: [{ index: 0, message: { role: 'assistant', content: hitCached.answer || '', ...(hitCached.toolCalls ? { tool_calls: hitCached.toolCalls } : {}) }, finish_reason: hitCached.toolCalls ? 'tool_calls' : 'stop' }],
+        usage: usageHit,
+      };
+      if (!wantStream) return json(res, 200, done);
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      const delta = { id: done.id, object: 'chat.completion.chunk', created: done.created, model: MODEL_ID, choices: [{ index: 0, delta: { role: 'assistant', content: hitCached.answer || '' }, finish_reason: null }] };
+      res.write(`data: ${JSON.stringify(delta)}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...delta, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...delta, choices: [], usage: usageHit })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      return res.end();
+    }
+  }
   const openUpstream = (q) =>
     fetch(CFG.base + CFG.chatPath, {
       method: 'POST',
@@ -359,6 +413,7 @@ async function handleChat(req, res) {
         usage: usageOut(''),
       });
     }
+    if (mayCache && answer) CACHE.put(cKey, { answer, toolCalls: null });
     return json(res, 200, {
       id,
       object: 'chat.completion',
@@ -494,6 +549,7 @@ async function handleChat(req, res) {
         usage: usageOut(answer),
       });
     }
+    if (mayCache && answer) CACHE.put(cKey, { answer, toolCalls: null });
     res.write('data: [DONE]\n\n');
     res.end();
     log(
@@ -554,6 +610,13 @@ const server = http.createServer(async (req, res) => {
           completionTokens: stats.completionTokens,
           estimatedBatches: stats.estimated,
           cost: 0,
+          cacheHits: stats.cacheHits || 0,
+          cache: CACHE.stats(),
+          prefix: {
+            matchedChars: stats.prefixMatched || 0,
+            freshChars: stats.prefixFresh || 0,
+            reuse: stats.prefixMatched ? Number((stats.prefixMatched / (stats.prefixMatched + stats.prefixFresh)).toFixed(3)) : 0,
+          },
         },
       });
     }

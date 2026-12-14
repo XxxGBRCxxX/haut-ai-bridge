@@ -53,6 +53,8 @@ code{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding
       <div class="k">上下文压缩</div><div class="mono" id="compress">—</div>
       <div class="k">用量（估）</div><div class="mono" id="usage">—</div>
       <div class="k">费用</div><div class="mono" id="cost">—</div>
+      <div class="k">本地缓存</div><div class="mono" id="cache">—</div>
+      <div class="k">前缀复用</div><div class="mono" id="prefix">—</div>
     </div>
     <div class="row">
       <button class="ghost" id="refresh">刷新状态</button>
@@ -108,6 +110,14 @@ async function status(){
     ? ('输入 ' + st.promptTokens + ' / 输出 ' + st.completionTokens + ' tok（按字数估）')
     : '本轮会话还没有请求';
   $('#cost').textContent = '¥0（学校模型不按量计费）';
+  const ca = st.cache || {};
+  $('#cache').textContent = (ca.hits || ca.misses)
+    ? ('命中 ' + ca.hits + ' / 未命中 ' + ca.misses + '（' + Math.round((ca.hitRate || 0) * 100) + '%），在库 ' + ca.size + ' 条')
+    : '还没有请求';
+  const px = st.prefix || {};
+  $('#prefix').textContent = (px.matchedChars || px.freshChars)
+    ? ('省掉重发 ' + px.matchedChars + ' 字 / 新发 ' + px.freshChars + ' 字（复用 ' + Math.round((px.reuse || 0) * 100) + '%）')
+    : '还没有请求';
 }
 
 async function tick(){

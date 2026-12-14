@@ -326,6 +326,28 @@ const B = `http://127.0.0.1:${APP}`;
   ok(t.includes('build_apk') && t.includes('open_app') && t.includes('browser'), '任意工具名透传', 'ok');
 }
 
+
+// 3m) 本地缓存纯逻辑：键稳定、TTL 过期、LRU 淘汰、前缀记账
+{
+  const { cacheKey, hashKey, TtlLru, cacheable, prefixStats } = await import('./src/cache.mjs');
+  const a = cacheKey({ model: 'm', messages: [{ role: 'user', content: '你好' }], tools: [{ function: { name: 'b' } }, { function: { name: 'a' } }], temperature: 0 });
+  const b = cacheKey({ model: 'm', messages: [{ role: 'user', content: '你好' }], tools: [{ function: { name: 'a' } }, { function: { name: 'b' } }], temperature: 0 });
+  ok(a === b, '工具顺序不影响缓存键', 'ok');
+  ok(hashKey('abc') === hashKey('abc') && hashKey('abc') !== hashKey('abd'), 'hash 稳定且区分', 'ok');
+  const c = new TtlLru({ ttlMs: 50, max: 2 });
+  c.put('k1', { answer: '1' }, 1000);
+  ok(c.get('k1', 1020)?.answer === '1', '未过期能命中', 'ok');
+  ok(c.get('k1', 2000) === null, '过期读不到', 'ok');
+  const d = new TtlLru({ ttlMs: 10000, max: 2 });
+  d.put('a', 1, 1); d.put('b', 2, 2); d.put('c', 3, 3);
+  ok(d.size === 2 && d.get('a', 4) === null, '超过上限淘汰最久未用', String(d.size));
+  ok(cacheable({ tools: [], temperature: 0 }) === true, '无工具可缓存', 'ok');
+  ok(cacheable({ tools: [{ function: { name: 'x' } }], temperature: 0 }) === false, '带工具不缓存', 'ok');
+  ok(cacheable({ tools: [], temperature: 1 }) === false, '高温度不缓存', 'ok');
+  const p2 = prefixStats('前缀相同的部分变化', '前缀相同的部分变了');
+  ok(p2.matched === 8 && p2.fresh === 1, '前缀命中 8 字 / 新发 1 字', JSON.stringify(p2));
+}
+
 // 4) 非流式 + 会话复用
 {
   const j = await (
