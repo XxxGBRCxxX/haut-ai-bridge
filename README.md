@@ -65,6 +65,12 @@ DeepSeek Harness / Cherry Studio / Open WebUI / LobeChat 都是这个填法。�
    体 `{inputs:{}, query, response_mode:'streaming', conversation_id?, parent_message_id?, user}`。
 8. **SSE 翻译**：`event: message` → `delta.content`；`event: agent_thought` → `delta.reasoning_content`；`message_end` → `finish_reason` + `[DONE]`。
 
+### 客户端要一个「密钥」怎么办
+
+DSH 这类客户端会先看「这个供应商有没有 Key」，**没有就根本不发请求**（报 `No API key for provider: <id>`）。
+桥本身不校验 Key（除非设了 `PROXY_KEY`），所以随便填一个非空值就行，比如 `sk-local`。
+填完这一步不用重启桥。
+
 ## 已知边界（先说清楚，免得白等）
 
 - **不支持图片/文件输入**，也不支持 function calling，工大 AI 那边没有这些能力。

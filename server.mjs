@@ -216,17 +216,23 @@ async function handleChat(req, res) {
     });
   }
 
+  if (Array.isArray(body.tools) && body.tools.length && !TOOLS_WARNED) {
+    TOOLS_WARNED = true;
+    log('warn', '请求里带了 tools（工具定义）：工大 AI 不支持函数调用，这份定义会被忽略，模型只回文本');
+  }
   const id = 'chatcmpl-' + Math.random().toString(36).slice(2, 12);
   let convId = st.conversationId || '';
   let msgId = '';
   let answer = '';
   let firstAt = 0;
+  let usage = null; // 上游 message_end 里若有 metadata.usage 就照抄，没有就回 0（不编）
 
   if (!wantStream) {
     for await (const ev of sseEvents(up)) {
       if (ev.event === 'message' && typeof ev.answer === 'string') answer += ev.answer;
       if (ev.conversation_id) convId = ev.conversation_id;
       if (ev.message_id) msgId = ev.message_id;
+      if (ev.metadata && ev.metadata.usage) usage = ev.metadata.usage;
     }
     CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
     log('info', `chat ← ${answer.length} 字 / ${Date.now() - t0}ms`);
@@ -236,7 +242,13 @@ async function handleChat(req, res) {
       created: Math.floor(Date.now() / 1000),
       model,
       choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      usage: usage
+        ? {
+            prompt_tokens: usage.prompt_tokens || 0,
+            completion_tokens: usage.completion_tokens || 0,
+            total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
+          }
+        : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     });
   }
 
@@ -266,7 +278,10 @@ async function handleChat(req, res) {
       } else if (ev.event === 'agent_thought') {
         const t = ev.thought || ev.observation || '';
         if (t) head({ reasoning_content: t });
-      } else if (ev.event === 'message_end') break;
+      } else if (ev.event === 'message_end') {
+        if (ev.metadata && ev.metadata.usage) usage = ev.metadata.usage;
+        break;
+      }
       else if (ev.event === 'error') {
         log('error', '上游事件 error：' + String(ev.message || ''));
         send({ error: { message: String(ev.message || 'upstream error'), type: 'upstream_error' } });
@@ -372,6 +387,14 @@ const server = http.createServer(async (req, res) => {
     // ---- OpenAI 兼容
     if (p === '/v1/models') {
       return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut' }] });
+    }
+    // 有些客户端会先 GET /v1/models/<id> 探模型；回了它就不用等超时再试
+    if (p.startsWith('/v1/models/') && req.method === 'GET') {
+      const want = decodeURIComponent(p.slice('/v1/models/'.length));
+      if (want !== MODEL_ID) {
+        return json(res, 404, { error: { message: 'model not found: ' + want, type: 'invalid_request_error' } });
+      }
+      return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut' });
     }
     if (p === '/v1/chat/completions' && req.method === 'POST') {
       if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {
