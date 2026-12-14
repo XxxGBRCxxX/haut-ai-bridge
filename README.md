@@ -1,0 +1,111 @@
+# 工大 AI 桥（haut-ai-bridge）
+
+统一身份认证登录 → 换出工大 AI 的票 → 把工大 AI 包装成 **OpenAI 兼容接口**，自带网页控制台与代理日志。
+
+- 纯 Node.js（18+），**零第三方依赖**，不用 `npm install`
+- 登录态只存在内存 + `./.creds.json`（权限 0600，只存票和账号名，**不存密码**）
+- 日志里票会被自动打码（`redact()`），控制台 1.5 秒轮询刷新
+- 支不支持工具调用？**不支持**：工大 AI 那边只是普通对话接口，这里只翻译流式/非流式文本
+
+## 一键启动
+
+Windows：双击 **`start.bat`**（会自动找 node、打开 <http://127.0.0.1:8790/>、再起服务）。
+
+命令行：
+
+```bash
+node server.mjs
+# 或
+npm start
+```
+
+打开 <http://127.0.0.1:8790/> → 填学号 / 统一认证密码 → 「登录并取票」。
+
+## 接到客户端里
+
+在任意支持「自定义 OpenAI 兼容供应商」的客户端里填：
+
+| 项 | 值 |
+| --- | --- |
+| Base URL | `http://127.0.0.1:8790/v1` |
+| API Key | 随便填（除非启动时设了 `PROXY_KEY`，那就填它） |
+| 模型 | `haut-ai` |
+
+DeepSeek Harness / Cherry Studio / Open WebUI / LobeChat 都是这个填法。流式、`reasoning_content`（工大 AI 的思考过程）都会正常透出来。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `PORT` | `8790` | 监听端口 |
+| `PROXY_KEY` | 空 | 设了就要求 `Authorization: Bearer <PROXY_KEY>`；**不设 = 本机任何程序都能用**，别把端口暴露到公网 |
+| `MODEL_ID` | `haut-ai` | `/v1/models` 里报的模型名 |
+| `AI_BASE` | `https://chat.haut.edu.cn` | 工大 AI 站点（请求 `/` 会被 301 带到 `/chat/<appCode>`） |
+| `CONSOLE_BASE` | `https://console.haut.edu.cn` | 控制台（`/console/api/account/profile`） |
+| `CAS_BASE` | `https://cas.haut.edu.cn` | 统一认证 |
+| `MAP_BASE` | `https://mapp.haut.edu.cn` | 移动端 CAS |
+| `HAUT_BASE` | `https://chat.haut.edu.cn/api/chat-messages` | 上游对话接口，自检时指到假服务 |
+| `HAUT_FAKE_TOKEN` | 空 | 灌一张假票（只给 `selftest.mjs` 用） |
+
+## 协议（这一层是本项目的核心）
+
+1. **应用码**：`GET https://chat.haut.edu.cn/` → 301 → `/chat/<appCode>`，从 Location 里抠。
+2. **CAS 登录页**：`GET https://mapp.haut.edu.cn/cas/login?service=https://chat.haut.edu.cn/ai-capability-center/login?...`
+   - 从 HTML 抠 `name="lt"`、`name="execution"`（隐藏域）与 `<form action>`
+   - `action` 里的 `;jsessionid=…` 必须去掉，否则回「无效的登录流程」
+3. **提交**：`POST <action>`，字段 `username` / `password` / `lt` / `execution` / `_eventId=submit` / `submit=登录`
+   - 密码编码是 **`{gilight}_` + Base64(明文)**（工大 CAS 的固定前缀，不是加密）
+4. **要票**：依次对 `https://chat.haut.edu.cn/ai-capability-center`、`https://chat.haut.edu.cn/chat/<appCode>` 发
+   `GET /cas/login?service=<目标>`，哪一跳的 Location 带 `?access_token=…` 就停，取票。
+5. **用户 id**：`GET https://console.haut.edu.cn/console/api/account/profile`（带票）→ 取 `id`。
+6. **Web 票**：`GET https://chat.haut.edu.cn/api/passport?access_token=<票>&user_id=<id>`，带 `X-App-Code`，
+   回包里的 `data.access_token` 就是发对话要用的票。
+7. **对话**：`POST https://chat.haut.edu.cn/api/chat-messages`，头带
+   `Authorization: Bearer <web票>`、`X-App-Code: <appCode>`、`authorizationother: Bearer <web票>`、`accept: text/event-stream`；
+   体 `{inputs:{}, query, response_mode:'streaming', conversation_id?, parent_message_id?, user}`。
+8. **SSE 翻译**：`event: message` → `delta.content`；`event: agent_thought` → `delta.reasoning_content`；`message_end` → `finish_reason` + `[DONE]`。
+
+## 已知边界（先说清楚，免得白等）
+
+- **不支持图片/文件输入**，也不支持 function calling，工大 AI 那边没有这些能力。
+- 工大那边把会话历史放在服务端，所以本服务按 `user` 记 `conversation_id`；只有「最后一条是 user、上一条是 assistant」时才复用，
+  中途出现 `system`/`tool` 就会新开一个会话（历史的 system 会被压进 `query` 里）。
+- 页面上下文若要求**验证码/滑块**，自动登录会明确失败并说明原因；这时用浏览器登录后手动粘票（见下）。
+- 登录票会过期，过期后 `/v1/chat/completions` 回 401 并在日志里写「票过期，请重新登录」。
+
+## 手动粘票（自动登录被验证码挡住时）
+
+浏览器登录 <https://chat.haut.edu.cn/> 后，F12 → Network → 任一次 `chat-messages` 请求里抄 `authorizationother` 的票，
+然后：
+
+```bash
+node -e "const f='./.creds.json';require('fs').writeFileSync(f,JSON.stringify({token:'粘这里',consoleToken:'粘这里',appCode:'抄 /chat/ 后面那段',user:{name:'浏览器登录'},at:Date.now()},null,2),{mode:0o600})"
+```
+
+再 `node server.mjs` 即可（`HAUT_FAKE_TOKEN` 别设）。
+
+## 实测（2026-12-14，真账号）
+
+回包原文都贴在 [`docs/实测记录.md`](docs/实测记录.md)，这里只放结论：
+
+| 分支 | 结果 |
+| --- | --- |
+| 真账号登录（学号 + 统一认证密码） | **成功**：拿到站点应用码，console 票 236 字，Web 票 351 字 |
+| 用这张票打 `/v1/chat/completions` | **成功**：回「1+1等于2。」，2423ms |
+| 票坏了/过期（上游 401 `Invalid token`） | 清内存票 + 删 `.creds.json`，回「票已过期……重新登录一次即可」 |
+| 统一认证要验证码 | 提交凭据**之前**就停手，直说「自动登录过不去，只能浏览器登一次再粘票」 |
+
+验证码那条是用本地固定页跑同一份 `login()` 复现的（真站点这次没弹验证码，也不拿错密码去把它逼出来）；票自然过期的真实时长还没测到。
+
+## 自检
+
+```bash
+node selftest.mjs
+```
+
+起一个假 Dify 上游 + 假票，跑 18 项断言（控制台页面、状态、流式翻译、会话复用、日志脱敏、参数校验、`/v1/models`），
+**不联网、不需要真账号**。
+
+## 许可
+
+MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。

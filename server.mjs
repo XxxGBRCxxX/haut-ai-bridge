@@ -1,0 +1,406 @@
+#!/usr/bin/env node
+/**
+ * 工大 AI 桥：统一认证登录 + OpenAI 兼容反代 + 网页控制台。
+ *
+ *  浏览器 WebUI ──/api/login──▶ cas.mjs（CAS 全套）──▶ 存票
+ *  任意 OpenAI 客户端 ──/v1/chat/completions──▶ 本文件翻译 ──▶ chat.haut.edu.cn/api/chat-messages
+ *
+ * 零依赖（Node 18+ 自带 fetch）。票只留在内存 + 可选的 .creds.json（0600），不写日志。
+ */
+
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AI_HOST, login as casLogin } from './src/cas.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ENV = process.env;
+const PORT = Number(ENV.PORT || 8790);
+const HOST = ENV.HOST || '127.0.0.1';
+const PROXY_KEY = ENV.PROXY_KEY || '';
+const MODEL_ID = ENV.MODEL_ID || 'haut-ai';
+const VERSION = (() => {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8'));
+    return j.version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
+const CREDS_FILE = path.join(HERE, '.creds.json');
+
+const CFG = {
+  base: (ENV.HAUT_BASE || AI_HOST).replace(/\/+$/, ''),
+  chatPath: '/api/chat-messages',
+  ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+};
+
+/** 当前凭据（内存为准；启动时尝试从 .creds.json 恢复） */
+let cred = null; // { token, consoleToken, cookie, appCode, user, at }
+const CONVS = new Map(); // user -> { conversationId, parentMessageId }
+
+// ------------------------------------------------------------------ 日志
+const LOGS = [];
+const MAX_LOG = 500;
+function log(level, msg) {
+  const line = { t: Date.now(), level, msg: String(msg) };
+  LOGS.push(line);
+  if (LOGS.length > MAX_LOG) LOGS.shift();
+  const stamp = new Date(line.t).toISOString().slice(11, 19);
+  console.log(`[${stamp}] ${level} ${line.msg}`);
+}
+
+const redact = (s) =>
+  String(s).replace(/(access_token|token|ticket|code|authorizationother)=([A-Za-z0-9_.%\-]{8,})/gi, '$1=***');
+
+// ------------------------------------------------------------------ 凭据持久化
+async function loadCreds() {
+  try {
+    const raw = await fsp.readFile(CREDS_FILE, 'utf8');
+    const j = JSON.parse(raw);
+    if (j && j.token) {
+      cred = j;
+      log('info', '已从 .creds.json 恢复凭据（' + (j.user?.name || '?') + '）');
+    }
+  } catch {}
+}
+async function saveCreds() {
+  if (!cred) return;
+  try {
+    await fsp.writeFile(CREDS_FILE, JSON.stringify(cred, null, 2), { mode: 0o600 });
+  } catch (e) {
+    log('warn', '凭据落盘失败：' + e.message);
+  }
+}
+
+// ------------------------------------------------------------------ OpenAI 助手
+const json = (res, code, obj) => {
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(obj));
+};
+const needCred = (res) =>
+  json(res, 401, {
+    error: { message: '还没有工大 AI 的票：先打开网页控制台用统一认证登一次', type: 'authentication_error' },
+  });
+
+const contentOf = (m) => {
+  const c = m?.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c.map((p) => (typeof p === 'string' ? p : p?.type === 'text' ? p.text || '' : '')).join('');
+  }
+  return '';
+};
+
+function toQuery(messages, hasConv) {
+  const list = Array.isArray(messages) ? messages : [];
+  let last = -1;
+  for (let i = list.length - 1; i >= 0; i--) if (list[i]?.role === 'user') { last = i; break; }
+  if (last < 0) return '';
+  const q = contentOf(list[last]);
+  if (hasConv) return q;
+  const parts = [];
+  for (const m of list.slice(0, last)) {
+    const c = contentOf(m);
+    if (!c) continue;
+    parts.push(m.role === 'system' ? `[系统要求]\n${c}` : m.role === 'assistant' ? `[之前的回答]\n${c}` : `[之前的问题]\n${c}`);
+  }
+  return parts.length ? parts.join('\n\n') + '\n\n[现在的问题]\n' + q : q;
+}
+
+function upstreamHeaders() {
+  const h = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    'accept-encoding': 'identity',
+    'user-agent': CFG.ua,
+    'x-app-code': cred.appCode || '',
+    origin: CFG.base,
+    referer: CFG.base + '/chat/' + (cred.appCode || ''),
+  };
+  if (cred.consoleToken || cred.token) h.authorization = 'Bearer ' + (cred.consoleToken || cred.token);
+  if (cred.token) h.authorizationother = 'Bearer ' + cred.token;
+  if (cred.cookie) h.cookie = cred.cookie;
+  return h;
+}
+
+async function* sseEvents(resp) {
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      const p = line.slice(5).trim();
+      if (!p) continue;
+      try {
+        yield JSON.parse(p);
+      } catch {}
+    }
+  }
+}
+
+const chunkOf = (id, model, delta, finish = null) => ({
+  id,
+  object: 'chat.completion.chunk',
+  created: Math.floor(Date.now() / 1000),
+  model,
+  choices: [{ index: 0, delta, finish_reason: finish }],
+});
+
+async function handleChat(req, res) {
+  if (!cred) return needCred(res);
+  let raw = '';
+  for await (const b of req) raw += b;
+  let body;
+  try {
+    body = JSON.parse(raw || '{}');
+  } catch {
+    return json(res, 400, { error: { message: 'invalid json' } });
+  }
+  const user = typeof body.user === 'string' && body.user ? body.user : 'default';
+  const st = CONVS.get(user) || {};
+  const query = toQuery(body.messages, !!st.conversationId);
+  if (!query.trim()) return json(res, 400, { error: { message: 'messages 里没有用户内容' } });
+
+  const model = body.model || MODEL_ID;
+  const wantStream = body.stream !== false;
+  const online = !!(body.online ?? body.web_search ?? false);
+
+  const t0 = Date.now();
+  log('info', `chat → ${query.length} 字${wantStream ? '（流式）' : ''}`);
+  let up;
+  try {
+    up = await fetch(CFG.base + CFG.chatPath, {
+      method: 'POST',
+      headers: upstreamHeaders(),
+      body: JSON.stringify({
+        response_mode: 'streaming',
+        conversation_id: st.conversationId || '',
+        query,
+        teaching_task_ids: '',
+        parent_message_id: st.parentMessageId || null,
+        inputs: { online: online ? '是' : '否' },
+        files: [],
+      }),
+    });
+  } catch (e) {
+    log('error', '上游连不上：' + e.message);
+    return json(res, 502, { error: { message: '上游连不上：' + e.message, type: 'upstream_error' } });
+  }
+  if (!up.ok) {
+    const txt = await up.text().catch(() => '');
+    log('error', `上游 ${up.status}：${redact(txt).slice(0, 200)}`);
+    // 401 就是票过期或伪造：把内存票和 .creds.json 一起丢掉，免得后面每一次都白撞
+    if (up.status === 401) {
+      cred = null;
+      await fsp.rm(CREDS_FILE, { force: true }).catch(() => {});
+      log('warn', '上游说票无效，已经把票清掉：请在控制台重新登一次');
+      return json(res, 401, {
+        error: {
+          message: '票已过期（上游 401 ' + (txt.slice(0, 120) || 'Invalid token') + '）：重新登录一次即可',
+          type: 'authentication_error',
+        },
+      });
+    }
+    return json(res, up.status, {
+      error: { message: `upstream ${up.status}: ${txt.slice(0, 400)}`, type: up.status === 403 ? 'authentication_error' : 'upstream_error' },
+    });
+  }
+
+  const id = 'chatcmpl-' + Math.random().toString(36).slice(2, 12);
+  let convId = st.conversationId || '';
+  let msgId = '';
+  let answer = '';
+  let firstAt = 0;
+
+  if (!wantStream) {
+    for await (const ev of sseEvents(up)) {
+      if (ev.event === 'message' && typeof ev.answer === 'string') answer += ev.answer;
+      if (ev.conversation_id) convId = ev.conversation_id;
+      if (ev.message_id) msgId = ev.message_id;
+    }
+    CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
+    log('info', `chat ← ${answer.length} 字 / ${Date.now() - t0}ms`);
+    return json(res, 200, {
+      id,
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    });
+  }
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`);
+  let created = false;
+  const head = (delta) => {
+    if (!created) {
+      created = true;
+      send(chunkOf(id, model, { role: 'assistant', ...delta }));
+    } else if (delta && Object.keys(delta).length) send(chunkOf(id, model, delta));
+  };
+
+  try {
+    for await (const ev of sseEvents(up)) {
+      if (ev.conversation_id) convId = ev.conversation_id;
+      if (ev.message_id) msgId = ev.message_id;
+      if (ev.event === 'message' && typeof ev.answer === 'string' && ev.answer) {
+        if (!firstAt) firstAt = Date.now();
+        answer += ev.answer;
+        head({ content: ev.answer });
+      } else if (ev.event === 'agent_thought') {
+        const t = ev.thought || ev.observation || '';
+        if (t) head({ reasoning_content: t });
+      } else if (ev.event === 'message_end') break;
+      else if (ev.event === 'error') {
+        log('error', '上游事件 error：' + String(ev.message || ''));
+        send({ error: { message: String(ev.message || 'upstream error'), type: 'upstream_error' } });
+        break;
+      }
+    }
+    CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
+    head({});
+    send(chunkOf(id, model, {}, 'stop'));
+    res.write('data: [DONE]\n\n');
+    res.end();
+    log(
+      'info',
+      `chat ← ${answer.length} 字 / 首字 ${firstAt ? firstAt - t0 + 'ms' : '—'} / 总 ${Date.now() - t0}ms`,
+    );
+  } catch (e) {
+    log('error', '流中断：' + e.message);
+    try {
+      send({ error: { message: String(e.message || e), type: 'proxy_error' } });
+    } catch {}
+    res.end();
+  }
+}
+
+// ------------------------------------------------------------------ 静态文件
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' };
+
+async function serveStatic(res, p) {
+  const file = path.join(HERE, 'public', p === '/' ? 'index.html' : p.replace(/^\/+/, ''));
+  if (!file.startsWith(path.join(HERE, 'public'))) return json(res, 403, { error: { message: 'forbidden' } });
+  try {
+    const buf = await fsp.readFile(file);
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+    res.end(buf);
+  } catch {
+    json(res, 404, { error: { message: 'not found' } });
+  }
+}
+
+// ------------------------------------------------------------------ 路由
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://localhost');
+  const p = u.pathname;
+
+  try {
+    // ---- WebUI API
+    if (p === '/api/status') {
+      return json(res, 200, {
+        loggedIn: !!cred,
+        user: cred?.user || null,
+        appCode: cred?.appCode || '',
+        at: cred?.at || 0,
+        model: MODEL_ID,
+        models: [MODEL_ID],
+        base: CFG.base,
+        logs: LOGS.length,
+        port: PORT,
+        host: HOST,
+        version: VERSION,
+        openaiPath: '/v1',
+        listen: `http://${HOST}:${PORT}`,
+      });
+    }
+
+    if (p === '/api/logs') {
+      const since = Number(u.searchParams.get('since') || 0);
+      return json(res, 200, { logs: LOGS.filter((l) => l.t > since) });
+    }
+
+    if (p === '/api/login' && req.method === 'POST') {
+      let raw = '';
+      for await (const b of req) raw += b;
+      const body = JSON.parse(raw || '{}');
+      log('info', `统一认证登录：${body.username || '(空)'}`);
+      if (!body.username || !body.password) return json(res, 400, { ok: false, why: '学号和密码都要填' });
+      const r = await casLogin(body.username, body.password, (m) => log('step', redact(m)));
+      if (!r.token) {
+        log('error', '登录失败：' + (r.why || '未知'));
+        return json(res, 200, { ok: false, why: r.why || '登录失败', diag: r.diag || [] });
+      }
+      cred = {
+        token: r.token,
+        consoleToken: r.consoleToken,
+        cookie: r.cookie,
+        appCode: r.appCode,
+        user: r.user,
+        at: Date.now(),
+      };
+      CONVS.clear();
+      await saveCreds();
+      log('info', `登录成功：${r.user.name}（Web 票 ${r.token.length} 字，应用 ${r.appCode}）`);
+      return json(res, 200, { ok: true, user: r.user, appCode: r.appCode });
+    }
+
+    if (p === '/api/logout' && req.method === 'POST') {
+      cred = null;
+      CONVS.clear();
+      await fsp.rm(CREDS_FILE, { force: true }).catch(() => {});
+      log('info', '已退出（内存票与 .creds.json 都清了）');
+      return json(res, 200, { ok: true });
+    }
+
+    // ---- OpenAI 兼容
+    if (p === '/v1/models') {
+      return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut' }] });
+    }
+    if (p === '/v1/chat/completions' && req.method === 'POST') {
+      if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {
+        return json(res, 401, { error: { message: 'bad proxy key', type: 'invalid_request_error' } });
+      }
+      return await handleChat(req, res);
+    }
+
+    if (p === '/health') return json(res, 200, { ok: true, loggedIn: !!cred, base: CFG.base });
+    if (p === '/favicon.ico') return json(res, 404, {});
+
+    return await serveStatic(res, p);
+  } catch (e) {
+    log('error', '请求处理异常：' + e.message);
+    try {
+      json(res, 500, { error: { message: e.message } });
+    } catch {}
+  }
+});
+
+await loadCreds();
+// 自检用：不登录也能验代理（只给 selftest 用，正常启动不设这个环境变量）
+if (ENV.HAUT_FAKE_TOKEN) {
+  cred = { token: ENV.HAUT_FAKE_TOKEN, consoleToken: ENV.HAUT_FAKE_TOKEN, appCode: 'app-test', user: { name: 'selftest' }, at: Date.now() };
+  log('warn', 'HAUT_FAKE_TOKEN 已设置：用的是假票（仅自检）');
+}
+server.listen(PORT, HOST, () => {
+  log('info', `控制台 http://127.0.0.1:${PORT}/`);
+  log('info', `OpenAI 兼容 http://${HOST}:${PORT}/v1  （模型 ${MODEL_ID}${PROXY_KEY ? '，需要 Bearer' : '，不校验 key'}）`);
+  log('info', `上游 ${CFG.base}${CFG.chatPath}`);
+  if (!cred) log('warn', '还没有票：打开控制台用统一认证登录一次');
+});

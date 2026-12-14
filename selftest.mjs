@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+/**
+ * 自检：不联网、不需要真票。
+ *
+ * 起一个假 Dify（/api/chat-messages），把 server.mjs 指过去（HAUT_BASE）+ 灌一张假票
+ * （HAUT_FAKE_TOKEN），然后照 OpenAI 客户端的样子发请求，检查翻译、日志、控制台页面。
+ *
+ * 跑法：node selftest.mjs
+ */
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+
+const MOCK = 8913;
+const APP = 8914;
+let bodies = [];
+
+const mock = http.createServer(async (req, res) => {
+  let raw = '';
+  for await (const b of req) raw += b;
+  const body = JSON.parse(raw || '{}');
+  bodies.push({ body, headers: req.headers });
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`);
+  send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '你' });
+  send({ event: 'agent_thought', conversation_id: 'c1', thought: '想想' });
+  send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '好' });
+  send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+  res.end();
+});
+mock.listen(MOCK);
+
+const proc = spawn(process.execPath, ['server.mjs'], {
+  env: { ...process.env, PORT: String(APP), HAUT_BASE: `http://127.0.0.1:${MOCK}`, HAUT_FAKE_TOKEN: 'fake-web' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+// 等「控制台 …」那一行（那行是在 listen 回调里打的），别抢跑
+await new Promise((resolve, reject) => {
+  let buf = '';
+  const timer = setTimeout(() => reject(new Error('服务 10s 内没起来')), 10000);
+  proc.stdout.on('data', (d) => {
+    buf += d.toString();
+    if (buf.includes('控制台 http')) { clearTimeout(timer); resolve(); }
+  });
+  proc.stderr.on('data', (d) => process.stderr.write(d));
+});
+
+let fails = 0;
+const ok = (c, n, x = '') => {
+  console.log((c ? '  ok   ' : '  FAIL ') + n + (c ? '' : '  ' + x));
+  if (!c) fails++;
+};
+const B = `http://127.0.0.1:${APP}`;
+
+// 1) 控制台页面能开
+{
+  const r = await fetch(B + '/');
+  const t = await r.text();
+  ok(r.status === 200 && t.includes('工大 AI 桥'), '首页 HTML 打开', String(r.status));
+}
+
+// 2) 状态：假票算已登录
+{
+  const j = await (await fetch(B + '/api/status')).json();
+  ok(j.loggedIn === true && j.appCode === 'app-test', '/api/status 报已登录', JSON.stringify(j));
+}
+
+// 3) 流式
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stream: true,
+      user: 'u1',
+      messages: [{ role: 'system', content: '你是助手' }, { role: 'user', content: '你好' }],
+    }),
+  });
+  const text = await r.text();
+  const lines = text.split('\n\n').map((s) => s.trim()).filter((s) => s.startsWith('data:')).map((s) => s.slice(5).trim());
+  const objs = lines.filter((l) => l !== '[DONE]').map((l) => JSON.parse(l));
+  const content = objs.map((o) => o.choices?.[0]?.delta?.content || '').join('');
+  const reasoning = objs.map((o) => o.choices?.[0]?.delta?.reasoning_content || '').join('');
+  ok(r.status === 200, '流式 200', String(r.status));
+  ok(objs[0]?.choices?.[0]?.delta?.role === 'assistant', '首块 role');
+  ok(content === '你好', '正文拼接', JSON.stringify(content));
+  ok(reasoning === '想想', '思考进 reasoning_content', JSON.stringify(reasoning));
+  ok(lines.at(-1) === '[DONE]', '以 [DONE] 结束');
+  ok(bodies[0].body.query.includes('[系统要求]'), '新会话压入 system', JSON.stringify(bodies[0].body.query));
+  ok(bodies[0].headers['x-app-code'] === 'app-test', '带上 X-App-Code', bodies[0].headers['x-app-code']);
+  ok(bodies[0].headers.authorizationother === 'Bearer fake-web', '带上 authorizationother');
+}
+
+// 4) 非流式 + 会话复用
+{
+  const j = await (
+    await fetch(B + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        stream: false,
+        user: 'u1',
+        messages: [
+          { role: 'user', content: '你好' },
+          { role: 'assistant', content: '你好' },
+          { role: 'user', content: '再说' },
+        ],
+      }),
+    })
+  ).json();
+  const last = bodies.at(-1).body;
+  ok(j.choices?.[0]?.message?.content === '你好', '非流式正文', JSON.stringify(j));
+  ok(last.conversation_id === 'c1', '复用 conversation_id', JSON.stringify(last.conversation_id));
+  ok(last.query === '再说', '复用会话只发最后一条', JSON.stringify(last.query));
+  ok(last.parent_message_id === 'm1', 'parent_message_id 接上', JSON.stringify(last.parent_message_id));
+}
+
+// 5) 日志有记录
+{
+  const j = await (await fetch(B + '/api/logs?since=0')).json();
+  ok(j.logs.length > 0, '/api/logs 有内容', JSON.stringify(j.logs.length));
+  ok(j.logs.every((l) => !/fake-web/.test(l.msg)), '日志里没有票明文');
+}
+
+// 6) 登录参数校验
+{
+  const r = await fetch(B + '/api/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: '', password: '' }),
+  });
+  const j = await r.json();
+  ok(j.ok === false, '空账号被拒', JSON.stringify(j));
+}
+
+// 7) /v1/models
+{
+  const j = await (await fetch(B + '/v1/models')).json();
+  ok(j.data?.[0]?.id === 'haut-ai', '/v1/models', JSON.stringify(j));
+}
+
+proc.kill();
+mock.close();
+console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
+process.exit(fails ? 1 : 0);

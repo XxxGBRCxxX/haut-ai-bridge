@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工大 AI 桥 · 控制台</title>
+<style>
+:root{--bg:#f6f7fb;--card:#fff;--fg:#1f2328;--dim:#656d76;--line:#e3e6ea;--acc:#5b6cf9;--ok:#1a9e5c;--bad:#d24545}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1c1f24;--fg:#e6e8eb;--dim:#9aa4b2;--line:#2a2f37;--acc:#8b98ff;--ok:#3ecf8e;--bad:#ff6b6b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:28px 18px 60px}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:var(--dim);font-size:13px;margin-bottom:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
+.card h2{font-size:15px;margin:0 0 12px;font-weight:600}
+label{display:block;font-size:13px;color:var(--dim);margin:10px 0 6px}
+input{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);font-size:15px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
+button{border:0;border-radius:10px;padding:10px 16px;font-size:14px;cursor:pointer;background:var(--acc);color:#fff}
+button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
+.dot.on{background:var(--ok)} .dot.off{background:var(--bad)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.kv{display:grid;grid-template-columns:96px 1fr;gap:6px 12px;font-size:13.5px}
+.kv .k{color:var(--dim)}
+#logbox{height:320px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px}
+.ln{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;white-space:pre-wrap;word-break:break-all;padding:1px 0}
+.ln .t{color:var(--dim);margin-right:8px}
+.ln.step{color:var(--acc)} .ln.error{color:var(--bad)} .ln.warn{color:#c98a00}
+.hint{font-size:12.5px;color:var(--dim);margin-top:8px}
+code{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:12.5px}
+.msg{font-size:13px;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>工大 AI 桥</h1>
+  <div class="sub">统一认证登录 · OpenAI 兼容反代 · 代理日志</div>
+
+  <div class="card">
+    <h2><span id="dot" class="dot off"></span><span id="state">未登录</span></h2>
+    <div class="kv">
+      <div class="k">账号</div><div id="who">—</div>
+      <div class="k">应用码</div><div id="app" class="mono">—</div>
+      <div class="k">登录时间</div><div id="at">—</div>
+      <div class="k">上游</div><div id="base" class="mono">—</div>
+      <div class="k">OpenAI 地址</div><div class="mono" id="openai">—</div>
+      <div class="k">模型</div><div class="mono" id="model">—</div>
+      <div class="k">端口</div><div class="mono" id="port">—</div>
+      <div class="k">版本</div><div class="mono" id="ver">—</div>
+    </div>
+    <div class="row">
+      <button class="ghost" id="refresh">刷新状态</button>
+      <button class="ghost" id="logout">退出登录（清票）</button>
+    </div>
+    <div class="hint">把上面的 <b>OpenAI 地址</b> 填进客户端的「自定义模型 API / 第三方模型提供商」：协议选 <b>OpenAI Chat Completions</b>，模型 ID 填 <code>haut-ai</code>，Key 随便填（除非设置了 PROXY_KEY）。本机端口见上面「端口」一行。</div>
+  </div>
+
+  <div class="card">
+    <h2>统一认证登录</h2>
+    <label for="u">学号</label>
+    <input id="u" autocomplete="username" placeholder="例如 20230001">
+    <label for="p">密码</label>
+    <input id="p" type="password" autocomplete="current-password" placeholder="统一身份认证密码">
+    <div class="row">
+      <button id="go">登录并取票</button>
+      <span class="hint">密码只在内存里编码一次就提交，不落盘、不进日志</span>
+    </div>
+    <div class="msg" id="msg"></div>
+    <div class="hint">如果这次要验证码/滑块，自动登录会被明确拒绝——请改用浏览器登录后粘票（README 里有说明）。</div>
+  </div>
+
+  <div class="card">
+    <h2>代理日志 <span class="hint" id="logn"></span></h2>
+    <div id="logbox"></div>
+    <div class="row"><button class="ghost" id="clear">清空显示</button></div>
+  </div>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let lastT = 0;
+
+function fmt(t){ if(!t) return '—'; const d=new Date(t); return d.toLocaleString('zh-CN'); }
+
+async function status(){
+  const r = await fetch('/api/status'); const j = await r.json();
+  $('#dot').className = 'dot ' + (j.loggedIn ? 'on' : 'off');
+  $('#state').textContent = j.loggedIn ? '已登录（票在内存里）' : '未登录';
+  $('#who').textContent = j.user ? (j.user.name + ' / ' + (j.user.id||'')) : '—';
+  $('#app').textContent = j.appCode || '—';
+  $('#at').textContent = fmt(j.at);
+  $('#base').textContent = j.base;
+  $('#openai').textContent = location.origin + '/v1';
+  $('#model').textContent = (j.models && j.models.length ? j.models.join(' · ') : j.model);
+  $('#port').textContent = j.port ? (j.port + '（监听 ' + (j.host || '127.0.0.1') + '）') : '—';
+  $('#ver').textContent = j.version ? ('v' + j.version) : '—';
+}
+
+async function tick(){
+  try{
+    const r = await fetch('/api/logs?since=' + lastT);
+    const j = await r.json();
+    const box = $('#logbox');
+    for(const l of j.logs){
+      lastT = Math.max(lastT, l.t);
+      const d = document.createElement('div');
+      d.className = 'ln ' + (l.level||'');
+      const t = new Date(l.t).toLocaleTimeString('zh-CN', {hour12:false});
+      d.innerHTML = '<span class="t">' + t + '</span>' + escapeHtml(l.msg);
+      box.appendChild(d);
+    }
+    if(j.logs.length) box.scrollTop = box.scrollHeight;
+    $('#logn').textContent = box.children.length ? ('显示 ' + box.children.length + ' 条') : '';
+  }catch(e){}
+}
+function escapeHtml(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+$('#refresh').onclick = status;
+$('#clear').onclick = () => { $('#logbox').innerHTML = ''; };
+$('#logout').onclick = async () => {
+  await fetch('/api/logout', {method:'POST'});
+  $('#msg').textContent = '已清票';
+  status();
+};
+$('#go').onclick = async () => {
+  const u = $('#u').value.trim(), p = $('#p').value;
+  if(!u || !p){ $('#msg').textContent = '学号和密码都要填'; return; }
+  $('#go').disabled = true;
+  $('#msg').textContent = '登录中…（CAS 要跟四五跳，通常 3~8 秒）';
+  try{
+    const r = await fetch('/api/login', {
+      method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({username:u, password:p})
+    });
+    const j = await r.json();
+    if(j.ok){
+      $('#msg').textContent = '登录成功：' + (j.user?.name||'') + '（应用 ' + j.appCode + '）';
+      $('#p').value = '';
+    }else{
+      $('#msg').textContent = '失败：' + (j.why||'未知');
+    }
+  }catch(e){
+    $('#msg').textContent = '请求失败：' + e.message;
+  }finally{
+    $('#go').disabled = false;
+    status();
+  }
+};
+
+status();
+setInterval(tick, 1500);
+setInterval(status, 8000);
+</script>
+</body>
+</html>
