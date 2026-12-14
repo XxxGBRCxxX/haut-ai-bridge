@@ -14,6 +14,7 @@ const MOCK = 8913;
 const APP = 8914;
 let bodies = [];
 
+let retryCount = 0;
 const mock = http.createServer(async (req, res) => {
   let raw = '';
   for await (const b of req) raw += b;
@@ -28,6 +29,18 @@ const mock = http.createServer(async (req, res) => {
     for (const part of [json.slice(0, 7), json.slice(7)]) {
       send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: part });
     }
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
+  if (q.includes('RETRYME')) {
+    retryCount += 1;
+    if (retryCount === 1) {
+      send({ event: 'error', message: 'Run failed: [gpustack] PluginInvokeError: 400 Client Error for url: http://x/v1/rerank' });
+      res.end();
+      return;
+    }
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '精简后成功' });
     send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
     res.end();
     return;
@@ -234,6 +247,36 @@ const B = `http://127.0.0.1:${APP}`;
   await r.text();
   const sent = String(bodies.at(-1)?.body?.query || '');
   ok(sent.includes('file_list') && sent.includes('必须调用工具'), 'tool_choice 指定名字', sent.slice(-80));
+}
+
+
+// 3h) 长上下文截断（纯函数，不起服务）
+{
+  const { renderTranscript } = await import('./src/tools.mjs');
+  const long = [];
+  for (let i = 0; i < 200; i++) long.push({ role: i % 2 ? 'assistant' : 'user', content: '第' + i + '条：' + '啊'.repeat(200) });
+  const out = renderTranscript(long, [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }], { maxChars: 2000 });
+  ok(out.length <= 2000, '超长上下文被截到上限内', String(out.length));
+  ok(out.includes('[可用工具]'), '截断后仍保留工具清单', out.slice(0, 40));
+}
+
+// 3i) 上游插件报错（rerank 400）自动换精简上下文重试一次
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stream: true,
+      user: 'u-retry',
+      messages: [
+        { role: 'system', content: '你是助手' },
+        { role: 'user', content: 'RETRYME 前情' },
+      ],
+      tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }],
+    }),
+  });
+  const text = await r.text();
+  ok(text.includes('精简后成功'), 'rerank 报错后重试拿到正文', text.includes('精简后成功') ? 'yes' : text.slice(0, 120));
 }
 
 // 4) 非流式 + 会话复用

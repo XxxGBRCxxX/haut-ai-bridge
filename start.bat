@@ -32,6 +32,11 @@ set "BUSY_PID="
 for /f "tokens=5" %%p in ('netstat -ano ^| findstr /r /c:"TCP.*:%PORT% .*LISTENING"') do if not defined BUSY_PID set "BUSY_PID=%%p"
 
 if defined BUSY_PID (
+  if /i "%~1"=="kill" (
+    echo [2/3] 按 kill 要求，杀掉占用 %PORT% 的进程 !BUSY_PID!
+    taskkill /PID !BUSY_PID! /F >nul 2>&1
+    exit /b 0
+  )
   if /i "%~1"=="restart" (
     echo [2/3] 端口 %PORT% 上有进程 !BUSY_PID!，按 restart 要求先关掉它
     taskkill /PID !BUSY_PID! /F >nul 2>&1
@@ -46,15 +51,26 @@ if defined BUSY_PID (
       echo        探到 /health = 200，说明桥已经在跑，直接打开控制台
       if not "%HAUT_NO_BROWSER%"=="1" start "" http://%HOST%:%PORT%/
       echo.
-      echo 要换新版本再跑，双击 start.bat 时带上 restart：
+      echo 要换新版本再跑，双击 start.bat 时带上 restart（会先杀旧进程）：
       echo     start.bat restart
+      echo 只想杀掉它、不启动：
+      echo     start.bat kill
       pause
       exit /b 0
     )
-    echo        但 /health 探不通：占着 %PORT% 的是别的程序
-    echo        先把它关掉，或者改 server.mjs 里的 PORT，再启动
-    pause
-    exit /b 2
+    rem /health 探不通：占着端口的是 node 时，多半是上一次没关掉的桥，直接杀掉再起
+    set "IMG="
+    for /f "tokens=1 delims=," %%n in ('tasklist /FI "PID eq !BUSY_PID!" /FO CSV /NH 2^>nul') do set "IMG=%%~n"
+    if /i "!IMG!"=="node.exe" (
+      echo        占着 %PORT% 的是 node（PID !BUSY_PID!，/health 不通，八成是旧桥），先杀掉它
+      taskkill /PID !BUSY_PID! /F >nul 2>&1
+      timeout /t 1 /nobreak >nul
+      set "BUSY_PID="
+    ) else (
+      echo        占着 %PORT% 的是 !IMG!，不是桥：先关掉它，或者改 PORT 再启动
+      pause
+      exit /b 2
+    )
   )
 )
 

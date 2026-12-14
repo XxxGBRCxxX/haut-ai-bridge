@@ -14,7 +14,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
-import { renderTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf } from './src/tools.mjs';
+import { renderTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf } from './src/tools.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
@@ -41,7 +41,7 @@ const CFG = {
 /** 当前凭据（内存为准；启动时尝试从 .creds.json 恢复） */
 let cred = null; // { token, consoleToken, cookie, appCode, user, at }
 const CONVS = new Map(); // user -> { conversationId, parentMessageId }
-let TOOLS_WARNED = false; // tools 只警告一次：工大 AI 没有 function calling
+let TOOLS_WARNED = false; // tools 提示只打一次：文本协议垫片在工作
 
 // ------------------------------------------------------------------ 日志
 const LOGS = [];
@@ -174,9 +174,11 @@ async function handleChat(req, res) {
   const useTools = tools.length > 0;
   // 带工具时不用 Dify 的会话续接：把整轮对话（含工具结果）渲染成一段文本，状态由客户端持有
   const forceTool = useTools ? forceToolOf(body.tool_choice) : null;
-  const query = useTools
-    ? renderTranscript(body.messages, tools, { forceTool })
+  const MAX_QUERY = Number(process.env.HAUT_MAX_QUERY || 32000);
+  let query = useTools
+    ? renderTranscript(body.messages, tools, { forceTool, maxChars: MAX_QUERY })
     : toQuery(body.messages, !!st.conversationId);
+  if (query.length > MAX_QUERY) query = query.slice(query.length - MAX_QUERY);
   if (!query.trim()) return json(res, 400, { error: { message: 'messages 里没有用户内容' } });
 
   const model = body.model || MODEL_ID;
@@ -185,21 +187,23 @@ async function handleChat(req, res) {
 
   const t0 = Date.now();
   log('info', `chat → ${query.length} 字${wantStream ? '（流式）' : ''}`);
-  let up;
-  try {
-    up = await fetch(CFG.base + CFG.chatPath, {
+  const openUpstream = (q) =>
+    fetch(CFG.base + CFG.chatPath, {
       method: 'POST',
       headers: upstreamHeaders(),
       body: JSON.stringify({
         response_mode: 'streaming',
         conversation_id: useTools ? '' : st.conversationId || '',
-        query,
+        query: q,
         teaching_task_ids: '',
         parent_message_id: st.parentMessageId || null,
         inputs: { online: online ? '是' : '否' },
         files: [],
       }),
     });
+  let up;
+  try {
+    up = await openUpstream(query);
   } catch (e) {
     log('error', '上游连不上：' + e.message);
     return json(res, 502, { error: { message: '上游连不上：' + e.message, type: 'upstream_error' } });
@@ -224,9 +228,9 @@ async function handleChat(req, res) {
     });
   }
 
-  if (Array.isArray(body.tools) && body.tools.length && !TOOLS_WARNED) {
+  if (useTools && !TOOLS_WARNED) {
     TOOLS_WARNED = true;
-    log('warn', '请求里带了 tools（工具定义）：工大 AI 不支持函数调用，这份定义会被忽略，模型只回文本');
+    log('info', `请求里带了 ${tools.length} 个工具：走文本协议垫片（模型回 \`\`\`tool JSON，桥翻成 tool_calls）`);
   }
   const id = 'chatcmpl-' + Math.random().toString(36).slice(2, 12);
   let convId = st.conversationId || '';
@@ -299,8 +303,11 @@ async function handleChat(req, res) {
 
   let mode = null; // null=还没看够；'text' 直接往外发；'tool' 憋着等 JSON
   let buf = '';
+  let attempt = 0;
   try {
-    for await (const ev of sseEvents(up)) {
+    while (true) {
+      let earlyFail = '';
+      for await (const ev of sseEvents(up)) {
       if (ev.conversation_id) convId = ev.conversation_id;
       if (ev.message_id) msgId = ev.message_id;
       if (ev.event === 'message' && typeof ev.answer === 'string' && ev.answer) {
@@ -331,10 +338,49 @@ async function handleChat(req, res) {
         break;
       }
       else if (ev.event === 'error') {
-        log('error', '上游事件 error：' + String(ev.message || ''));
-        send({ error: { message: String(ev.message || 'upstream error'), type: 'upstream_error' } });
+        const text = String(ev.message || '');
+        // 学校那边的插件（知识库 rerank）被打爆时，正文一个字还没出：换精简上下文重试一次
+        if (!answer && attempt === 0 && /rerank|PluginInvokeError|Run failed|400 Client Error/i.test(text)) {
+          earlyFail = text;
+          break;
+        }
+        log('error', '上游事件 error：' + text);
+        send({ error: { message: text || 'upstream error', type: 'upstream_error' } });
         break;
       }
+      }
+      if (!earlyFail && !answer.trim() && attempt === 0) {
+        earlyFail = '上游返回了空内容';
+      }
+      if (earlyFail) {
+        attempt = 1;
+        const small = compactTranscript(body.messages, tools);
+        log('warn', `上游插件报错（${earlyFail.slice(0, 90)}），改用精简上下文重试（${small.length} 字）`);
+        try {
+          up = await openUpstream(small);
+        } catch (e) {
+          log('error', '重试也连不上：' + e.message);
+          break;
+        }
+        if (!up.ok) {
+          log('error', `重试被上游拒：${up.status}`);
+          break;
+        }
+        answer = '';
+        firstAt = 0;
+        mode = null;
+        buf = '';
+        continue;
+      }
+      break;
+    }
+    if (!answer.trim()) {
+      // 重试过还是空：明说，别让客户端拿到一句空白当成功
+      log('error', '上游两次都没回内容，按失败回给客户端');
+      send({ error: { message: '学校模型这次没有返回内容（上下文可能过长，或上游忙）：已自动精简重试过，仍未成功', type: 'upstream_error' } });
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
     }
     if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
     if (useTools && mode === 'tool') {
@@ -355,6 +401,22 @@ async function handleChat(req, res) {
     }
     head({});
     send(chunkOf(id, model, {}, 'stop'));
+    if (body.stream_options && body.stream_options.include_usage) {
+      send({
+        id,
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [],
+        usage: usage
+          ? {
+              prompt_tokens: usage.prompt_tokens || 0,
+              completion_tokens: usage.completion_tokens || 0,
+              total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
+            }
+          : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      });
+    }
     res.write('data: [DONE]\n\n');
     res.end();
     log(

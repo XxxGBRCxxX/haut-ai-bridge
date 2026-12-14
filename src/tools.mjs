@@ -80,29 +80,76 @@ export function forceToolOf(choice) {
   return name ? String(name) : null;
 }
 
-/** 整轮对话 + 工具说明 → 一次上游 query */
-export function renderTranscript(messages, tools, opts = {}) {
+/** 只留「系统要求 + 最后一条用户消息 + 工具规则」：上游被长文本打爆时的降级版 */
+export function compactTranscript(messages, tools) {
   const list = Array.isArray(messages) ? messages : [];
   const parts = [];
   const toolBlock = renderTools(tools);
   if (toolBlock) parts.push('[可用工具]\n' + toolBlock);
-  for (const m of list) {
-    const t = renderMessage(m);
-    if (!t.trim()) continue;
-    parts.push(t);
-  }
+  const sys = list.filter((m) => m?.role === 'system' || m?.role === 'developer').map(renderMessage).filter(Boolean);
+  if (sys.length) parts.push(sys.join('\n\n'));
+  const lastUser = [...list].reverse().find((m) => m?.role === 'user');
+  if (lastUser) parts.push(renderMessage(lastUser));
   if (toolBlock) parts.push(TOOL_RULES);
-  // tool_choice=required/{function:{name}}：DSH 的「本轮必须调工具」要真传下去，
-  // 否则模型老老实实答一段文字，客户端那边就报「没有工具调用」
-  const force = opts.forceTool;
-  if (force) {
-    parts.push(
-      force === true
-        ? '[强制要求] 这一轮必须调用工具，不要直接回答文字。'
-        : `[强制要求] 这一轮必须调用工具 ${force}，不要直接回答文字。`,
-    );
-  }
+  parts.push('[说明] 篇幅所限，较早的对话已省略；请基于现在的内容继续。');
   return parts.join('\n\n');
+}
+
+/** 整轮对话 + 工具说明 → 一次上游 query（超长时保住系统提示与最近对话，从中间丢） */
+export function renderTranscript(messages, tools, opts = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const max = Number(opts.maxChars) || 0;
+  const toolBlock = renderTools(tools);
+  const head = toolBlock ? '[可用工具]\n' + toolBlock : '';
+  const tail = toolBlock ? TOOL_RULES : '';
+  const force = opts.forceTool
+    ? opts.forceTool === true
+      ? '[强制要求] 这一轮必须调用工具，不要直接回答文字。'
+      : `[强制要求] 这一轮必须调用工具 ${opts.forceTool}，不要直接回答文字。`
+    : '';
+
+  const systems = list.filter((m) => m?.role === 'system' || m?.role === 'developer').map(renderMessage).filter(Boolean);
+  const rest = list.filter((m) => m?.role !== 'system' && m?.role !== 'developer').map(renderMessage).filter(Boolean);
+
+  // 系统提示永远留下（太长就砍它自己，也不整段丢）
+  let sysText = systems.join('\n\n');
+  const budget = max > 0 ? max : Infinity;
+  const fixed = [head, tail, force].filter(Boolean).join('\n\n').length + 400;
+  if (sysText && fixed + sysText.length > budget) {
+    const room = Math.max(600, budget - fixed);
+    sysText = sysText.slice(0, room) + '\n[系统要求过长，后面已截断]';
+  }
+
+  const parts = [];
+  if (head) parts.push(head);
+  if (sysText) parts.push(sysText);
+  if (!max) {
+    parts.push(...rest);
+    if (tail) parts.push(tail);
+    if (force) parts.push(force);
+    return parts.join('\n\n');
+  }
+
+  // 从最近的一条往回塞，塞不下就停（宁可丢旧的，不丢新的）
+  const keep = [];
+  let used = parts.join('\n\n').length + tail.length + force.length + 200;
+  let dropped = 0;
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const piece = rest[i];
+    if (used + piece.length > max && keep.length) {
+      dropped = i + 1;
+      break;
+    }
+    keep.unshift(piece);
+    used += piece.length + 2;
+  }
+  if (dropped > 0) parts.push(`[说明] 较早的 ${dropped} 条对话因篇幅省略。`);
+  parts.push(...keep);
+  if (tail) parts.push(tail);
+  if (force) parts.push(force);
+  let out = parts.join('\n\n');
+  if (max > 0 && out.length > max) out = '[说明] 内容过长，前面已截断。\n' + out.slice(out.length - max);
+  return out;
 }
 
 /** 去掉 ```tool / ```json 外壳，返回里面的 JSON 文本 */
