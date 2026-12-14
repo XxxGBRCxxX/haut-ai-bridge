@@ -303,6 +303,18 @@ node selftest.mjs
 ## 许可
 
 MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。
+## 1.15.0（2026-12-14）
+
+**推理摘要也进 Responses 事件流了**：桥本来就把上游的 `agent_thought` 翻成 `reasoning_content`，这一版再翻一层：
+
+- 事件：`output_item.added`（`item.type: "reasoning"`）→ `reasoning_summary_part.added` → N×`reasoning_summary_text.delta` → `reasoning_summary_text.done` → `reasoning_summary_part.done` → `output_item.done`。
+- **编号改成动态**：`output_index` 由 `nextIndex++` 依次发放（有推理时推理占 0、正文占 1），`completed.output` 按 index 排序 ⇒ 推理在前、正文在后、工具调用接在后面，不会互相踩。
+- 上游没吐 `agent_thought` 时**一个推理事件都不发**（不拿空串凑一个 `reasoning` item）。
+
+自检 135 → **141 项**（mock 上加 `THINKME` 分支：两片推理 + 正文 + `message_end.usage`；钉住 delta 拼接、done.text 一致、`output[0].type === 'reasoning'`、usage 取值）。
+
+**没验到的**：真上游这条推理链路没验到 —— 桥重启后内存里的票丢了，`.creds.json` 也不在工作目录，`/api/status` 回 `loggedIn:false`；要验得先在 http://127.0.0.1:8790 用统一认证登一次。
+
 ## 1.14.0（2026-12-14）
 
 **`/v1/responses` 有流式了**（上一版如实写着 non-stream，这一版补上）：

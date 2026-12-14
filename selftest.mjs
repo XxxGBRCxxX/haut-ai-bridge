@@ -41,6 +41,14 @@ const mock = http.createServer(async (req, res) => {
     res.end();
     return;
   }
+  if (q.includes('THINKME')) {
+    send({ event: 'agent_thought', thought: '先想一下' });
+    send({ event: 'agent_thought', thought: '，再回答。' });
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '答案是四十二。' });
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1', metadata: { usage: { prompt_tokens: 11, completion_tokens: 5, total_tokens: 16 } } });
+    res.end();
+    return;
+  }
   if (q.includes('TWOTOOLS')) {
     const json = '```tool\n{"tool":"file_list","arguments":{"path":"/a"}}\n```\n```tool\n{"tool":"file_list","arguments":{"path":"/b"}}\n```';
     send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: json });
@@ -826,6 +834,32 @@ const B = `http://127.0.0.1:${APP}`;
   ok(argsDone.length === 2 && argsDone.every((e) => e.obj.arguments.includes('path')), '参数 done 事件带完整 arguments', argsDone.map((e) => e.obj.arguments).join('|'));
   const completed = evs.at(-1).obj.response;
   ok(completed.output.filter((o) => o.type === 'function_call').length === 2, 'completed.output 里有两个 function_call');
+}
+
+
+// 29) responses 流式里的推理摘要事件
+{
+  const r = await fetch(B + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, input: 'THINKME' }),
+  });
+  const text = await r.text();
+  const evs = text.split('\n\n').filter((b) => b.trim()).map((b) => {
+    const type = (b.split('\n').find((l) => l.startsWith('event:')) || '').slice(6).trim();
+    const data = b.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('');
+    let obj = null;
+    try { obj = JSON.parse(data); } catch {}
+    return { type, obj };
+  });
+  const types = evs.map((e) => e.type);
+  ok(types.includes('response.reasoning_summary_part.added'), '有 reasoning_summary_part.added', types.slice(0, 4).join(','));
+  const rd = evs.filter((e) => e.type === 'response.reasoning_summary_text.delta').map((e) => e.obj.delta).join('');
+  ok(rd === '先想一下，再回答。', '推理 delta 拼起来正确', JSON.stringify(rd));
+  const rDone = evs.find((e) => e.type === 'response.reasoning_summary_text.done');
+  ok(rDone && rDone.obj.text === rd, 'reasoning done.text 与 delta 一致');
+  const out = evs.at(-1).obj.response.output;
+  ok(out[0]?.type === 'reasoning' && out[1]?.type === 'message', 'output 里推理在前、正文在后', out.map((o) => o.type).join(','));
+  ok(evs.at(-1).obj.response.usage.output_tokens === 5, 'usage 从 message_end 里取到了', String(evs.at(-1).obj.response.usage.output_tokens));
 }
 
 proc.kill();

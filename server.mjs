@@ -1170,11 +1170,23 @@ const server = http.createServer(async (req, res) => {
         ev('response.in_progress', { response: baseResp() });
         let text = '';
         let opened = false;
+        let nextIndex = 0;
+        let msgIndex = -1;
+        let reasoning = null; // {id, index, text}
+        const openReasoning = () => {
+          if (reasoning) return reasoning;
+          const idx = nextIndex++;
+          reasoning = { id: 'rs_' + Math.random().toString(36).slice(2, 10), index: idx, text: '' };
+          ev('response.output_item.added', { output_index: idx, item: { id: reasoning.id, type: 'reasoning', status: 'in_progress', summary: [] } });
+          ev('response.reasoning_summary_part.added', { item_id: reasoning.id, output_index: idx, summary_index: 0, part: { type: 'summary_text', text: '' } });
+          return reasoning;
+        };
         const openText = () => {
           if (opened) return;
           opened = true;
-          ev('response.output_item.added', { output_index: 0, item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
-          ev('response.content_part.added', { item_id: itemId, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+          msgIndex = nextIndex++;
+          ev('response.output_item.added', { output_index: msgIndex, item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
+          ev('response.content_part.added', { item_id: itemId, output_index: msgIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
         };
         const toolItems = new Map(); // index -> {id, name, args, output_index}
         let usage2 = null;
@@ -1195,16 +1207,22 @@ const server = http.createServer(async (req, res) => {
               const ch2 = o.choices?.[0];
               if (!ch2) continue;
               const d = ch2.delta || {};
+              // 推理摘要：桥本来就把上游的 agent_thought 翻成 reasoning_content，这里再翻成 Responses 的 summary 事件
+              if (typeof d.reasoning_content === 'string' && d.reasoning_content) {
+                const r = openReasoning();
+                r.text += d.reasoning_content;
+                ev('response.reasoning_summary_text.delta', { item_id: r.id, output_index: r.index, summary_index: 0, delta: d.reasoning_content });
+              }
               if (typeof d.content === 'string' && d.content) {
                 openText();
                 text += d.content;
-                ev('response.output_text.delta', { item_id: itemId, output_index: 0, content_index: 0, delta: d.content });
+                ev('response.output_text.delta', { item_id: itemId, output_index: msgIndex, content_index: 0, delta: d.content });
               }
               if (Array.isArray(d.tool_calls)) {
                 for (const tc of d.tool_calls) {
                   const idx = Number(tc.index) || 0;
                   if (!toolItems.has(idx)) {
-                    const out = 1 + toolItems.size;
+                    const out = nextIndex++;
                     toolItems.set(idx, { id: tc.id || 'call_' + Math.random().toString(36).slice(2, 8), name: tc.function?.name || '', args: '', output_index: out });
                     ev('response.output_item.added', { output_index: out, item: { id: toolItems.get(idx).id, type: 'function_call', status: 'in_progress', name: toolItems.get(idx).name, arguments: '', call_id: toolItems.get(idx).id } });
                   }
@@ -1220,19 +1238,28 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const out = [];
+        const placed = [];
+        if (reasoning) {
+          ev('response.reasoning_summary_text.done', { item_id: reasoning.id, output_index: reasoning.index, summary_index: 0, text: reasoning.text });
+          ev('response.reasoning_summary_part.done', { item_id: reasoning.id, output_index: reasoning.index, summary_index: 0, part: { type: 'summary_text', text: reasoning.text } });
+          const rItem = { id: reasoning.id, type: 'reasoning', status: 'completed', summary: [{ type: 'summary_text', text: reasoning.text }] };
+          ev('response.output_item.done', { output_index: reasoning.index, item: rItem });
+          placed.push({ index: reasoning.index, item: rItem });
+        }
         if (opened) {
-          ev('response.output_text.done', { item_id: itemId, output_index: 0, content_index: 0, text });
-          ev('response.content_part.done', { item_id: itemId, output_index: 0, content_index: 0, part: { type: 'output_text', text, annotations: [] } });
+          ev('response.output_text.done', { item_id: itemId, output_index: msgIndex, content_index: 0, text });
+          ev('response.content_part.done', { item_id: itemId, output_index: msgIndex, content_index: 0, part: { type: 'output_text', text, annotations: [] } });
           const msgItem = { id: itemId, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] };
-          ev('response.output_item.done', { output_index: 0, item: msgItem });
-          out.push(msgItem);
+          ev('response.output_item.done', { output_index: msgIndex, item: msgItem });
+          placed.push({ index: msgIndex, item: msgItem });
         }
         for (const it of toolItems.values()) {
           ev('response.function_call_arguments.done', { item_id: it.id, output_index: it.output_index, arguments: it.args });
           const fnItem = { id: it.id, type: 'function_call', status: 'completed', name: it.name, arguments: it.args, call_id: it.id };
           ev('response.output_item.done', { output_index: it.output_index, item: fnItem });
-          out.push(fnItem);
+          placed.push({ index: it.output_index, item: fnItem });
         }
+        placed.sort((a, b) => a.index - b.index).forEach((x) => out.push(x.item));
         const finalResp = {
           id: rid2, object: 'response', created_at: createdAt, model: model2,
           status: 'completed',
