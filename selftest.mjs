@@ -21,6 +21,23 @@ const mock = http.createServer(async (req, res) => {
   bodies.push({ body, headers: req.headers });
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`);
+  const q = String(body.query || '');
+  if (q.includes('TOOLCALL')) {
+    // 演一次「模型要调工具」：分片吐，桥要能憋住并翻成 tool_calls
+    const json = '```tool\n{"tool":"file_list","arguments":{"path":"/tmp"}}\n```';
+    for (const part of [json.slice(0, 7), json.slice(7)]) {
+      send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: part });
+    }
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
+  if (q.includes('TOOLBAD')) {
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '```tool\n{不是 JSON\n```' });
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
   send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '你' });
   send({ event: 'agent_thought', conversation_id: 'c1', thought: '想想' });
   send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '好' });
@@ -116,6 +133,107 @@ const B = `http://127.0.0.1:${APP}`;
   ok(a.status === 200 && aj.id === 'haut-ai', '/v1/models/haut-ai', String(a.status));
   const b = await fetch(B + '/v1/models/nope');
   ok(b.status === 404, '/v1/models/nope 回 404', String(b.status));
+}
+
+
+// 3d) 工具调用：流式要翻成 tool_calls，非流式要出现在 message 里
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stream: true,
+      user: 'u-tool',
+      messages: [{ role: 'user', content: 'TOOLCALL 帮我列目录' }],
+      tools: [{ type: 'function', function: { name: 'file_list', description: '列目录', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }],
+    }),
+  });
+  const text = await r.text();
+  const lines = text.split('\n\n').map((s) => s.trim()).filter((s) => s.startsWith('data:')).map((s) => s.slice(5).trim()).filter((l) => l !== '[DONE]');
+  const objs = lines.map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+  const call = objs.flatMap((o) => o.choices?.[0]?.delta?.tool_calls || [])[0];
+  const finish = objs.map((o) => o.choices?.[0]?.finish_reason).filter(Boolean).pop();
+  ok(!!call, '流式出 tool_calls', JSON.stringify(call || {}).slice(0, 160));
+  ok(call?.function?.name === 'file_list', '工具名', String(call?.function?.name));
+  ok(call?.function?.arguments === '{"path":"/tmp"}', '参数是 JSON 字符串', String(call?.function?.arguments));
+  ok(finish === 'tool_calls', 'finish_reason=tool_calls', String(finish));
+  const contentAll = objs.map((o) => o.choices?.[0]?.delta?.content || '').join('');
+  ok(!contentAll.includes('tool'), '工具 JSON 没漏进正文', JSON.stringify(contentAll));
+}
+
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stream: false,
+      user: 'u-tool2',
+      messages: [
+        { role: 'user', content: 'TOOLCALL 帮我列目录' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'file_list', arguments: '{"path":"/tmp"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'file_list', content: 'a.txt\nb.txt' },
+      ],
+      tools: [{ type: 'function', function: { name: 'file_list', parameters: { type: 'object' } } }],
+    }),
+  });
+  const j = await r.json().catch(() => ({}));
+  const sent = String(bodies.at(-1)?.body?.query || '');
+  ok(sent.includes('[可用工具]') && sent.includes('file_list'), '工具说明进了 prompt', sent.slice(0, 80));
+  ok(sent.includes('[工具结果'), '上一条工具结果进了 prompt', sent.includes('[工具结果') ? 'yes' : 'no');
+  ok(j?.choices?.[0]?.finish_reason === 'tool_calls', '非流式 finish=tool_calls', JSON.stringify(j?.choices?.[0]));
+}
+
+// 3e) 说像工具但 JSON 坏了：当正文转发，别装成工具
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stream: false,
+      user: 'u-bad',
+      messages: [{ role: 'user', content: 'TOOLBAD' }],
+      tools: [{ type: 'function', function: { name: 'file_list' } }],
+    }),
+  });
+  const j = await r.json().catch(() => ({}));
+  ok(String(j?.choices?.[0]?.message?.content || '').includes('不是 JSON'), '坏 JSON 当正文', JSON.stringify(j?.choices?.[0]?.message).slice(0, 120));
+}
+
+
+// 3f) tool_choice=required 要把「必须调工具」写进 prompt
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stream: false,
+      user: 'u-force',
+      messages: [{ role: 'user', content: '随便聊聊' }],
+      tool_choice: 'required',
+      tools: [{ type: 'function', function: { name: 'file_list', parameters: { type: 'object' } } }],
+    }),
+  });
+  await r.text();
+  const sent = String(bodies.at(-1)?.body?.query || '');
+  ok(sent.includes('[强制要求]'), 'tool_choice=required 写进 prompt', sent.slice(-60));
+}
+
+// 3g) tool_choice=指定名字
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      stream: false,
+      user: 'u-force2',
+      messages: [{ role: 'user', content: '随便聊聊' }],
+      tool_choice: { type: 'function', function: { name: 'file_list' } },
+      tools: [{ type: 'function', function: { name: 'file_list', parameters: { type: 'object' } } }],
+    }),
+  });
+  await r.text();
+  const sent = String(bodies.at(-1)?.body?.query || '');
+  ok(sent.includes('file_list') && sent.includes('必须调用工具'), 'tool_choice 指定名字', sent.slice(-80));
 }
 
 // 4) 非流式 + 会话复用

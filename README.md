@@ -80,9 +80,37 @@ DSH 这类客户端会先看「这个供应商有没有 Key」，**没有就根�
 - 想换新版本：`start.bat restart` —— 先按 netstat 找到那个 PID、`taskkill` 掉，再启动。
 - `server.mjs` 也自己兜了一层：`EADDRINUSE` 时打一行人话并退出码 2，不再甩 Node 的 `node:events:505` 堆栈。
 
+## 工具调用（function calling 垫片）
+
+上游（Dify 版工大 AI）没有 `tools` 字段、也没有 function calling，而 DSH 这类客户端的插件/skill/MCP 全靠工具调用。
+桥里 `src/tools.mjs` 做了一层翻译：
+
+1. 把请求里的 `tools` 写成「可用工具」清单（名字 + 说明 + 参数 JSON Schema，各自截断）；
+2. 把整轮对话渲染成一段文本：`[之前的工具调用] file_list({"path":"/tmp"})`、`[工具结果 file_list] …` 都能看见；
+3. 要求模型**只在要调工具时**回一个代码块：
+
+   ````text
+   ```tool
+   {"tool":"file_list","arguments":{"path":"/tmp"}}
+   ```
+   ````
+
+4. 桥把它翻回 OpenAI 的 `tool_calls`（`arguments` 是 JSON 字符串）、`finish_reason: "tool_calls"`；
+   流式时先憋住开头十几个字判断是「正文」还是「工具块」，不会把 JSON 漏进正文。
+5. `tool_choice: "required"` / `{"function":{"name":…}}` 会翻成一句「这一轮必须调用工具」写进 prompt。
+
+**实测（2026-12-14，真账号）**：
+- `file_list` 请求 → 回 `tool_calls`，参数 `{"path":"/tmp"}`；
+- 把 `[工具结果] a.txt\nb.txt` 回传 → 模型用中文总结「有两个文件」；
+- `tool_choice: required` + `get_weather` → 回 `{"city":"郑州"}`（没有直接答天气）。
+
+**代价**：不能再复用 Dify 的服务端会话（工具结果要拼进 prompt），所以每轮都把整轮对话重发一次，token 多一些；
+会话状态改由客户端持有。这也是「完全对齐 DSH」必须付的账。
+
 ## 已知边界（先说清楚，免得白等）
 
-- **不支持图片/文件输入**，也不支持 function calling，工大 AI 那边没有这些能力。
+- **不支持图片/文件输入**，工大 AI 那边没有这些能力。
+- **function calling 是「文本协议」翻译出来的**，不是上游原生能力，见下一节；极端情况下模型不肯按格式回，就会退化成普通回答。
 - 工大那边把会话历史放在服务端，所以本服务按 `user` 记 `conversation_id`；只有「最后一条是 user、上一条是 assistant」时才复用，
   中途出现 `system`/`tool` 就会新开一个会话（历史的 system 会被压进 `query` 里）。
 - 页面上下文若要求**验证码/滑块**，自动登录会明确失败并说明原因；这时用浏览器登录后手动粘票（见下）。

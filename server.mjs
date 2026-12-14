@@ -14,6 +14,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
+import { renderTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf } from './src/tools.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
@@ -169,7 +170,13 @@ async function handleChat(req, res) {
   }
   const user = typeof body.user === 'string' && body.user ? body.user : 'default';
   const st = CONVS.get(user) || {};
-  const query = toQuery(body.messages, !!st.conversationId);
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  const useTools = tools.length > 0;
+  // 带工具时不用 Dify 的会话续接：把整轮对话（含工具结果）渲染成一段文本，状态由客户端持有
+  const forceTool = useTools ? forceToolOf(body.tool_choice) : null;
+  const query = useTools
+    ? renderTranscript(body.messages, tools, { forceTool })
+    : toQuery(body.messages, !!st.conversationId);
   if (!query.trim()) return json(res, 400, { error: { message: 'messages 里没有用户内容' } });
 
   const model = body.model || MODEL_ID;
@@ -185,7 +192,7 @@ async function handleChat(req, res) {
       headers: upstreamHeaders(),
       body: JSON.stringify({
         response_mode: 'streaming',
-        conversation_id: st.conversationId || '',
+        conversation_id: useTools ? '' : st.conversationId || '',
         query,
         teaching_task_ids: '',
         parent_message_id: st.parentMessageId || null,
@@ -235,8 +242,30 @@ async function handleChat(req, res) {
       if (ev.message_id) msgId = ev.message_id;
       if (ev.metadata && ev.metadata.usage) usage = ev.metadata.usage;
     }
-    CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
+    if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
     log('info', `chat ← ${answer.length} 字 / ${Date.now() - t0}ms`);
+    const calls = useTools ? parseToolCall(answer) : null;
+    if (calls) {
+      log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
+      return json(res, 200, {
+        id,
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: toOpenAIToolCalls(calls).map(({ index, ...rest }) => rest),
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      });
+    }
     return json(res, 200, {
       id,
       object: 'chat.completion',
@@ -268,6 +297,8 @@ async function handleChat(req, res) {
     } else if (delta && Object.keys(delta).length) send(chunkOf(id, model, delta));
   };
 
+  let mode = null; // null=还没看够；'text' 直接往外发；'tool' 憋着等 JSON
+  let buf = '';
   try {
     for await (const ev of sseEvents(up)) {
       if (ev.conversation_id) convId = ev.conversation_id;
@@ -275,7 +306,23 @@ async function handleChat(req, res) {
       if (ev.event === 'message' && typeof ev.answer === 'string' && ev.answer) {
         if (!firstAt) firstAt = Date.now();
         answer += ev.answer;
-        head({ content: ev.answer });
+        if (!useTools) {
+          head({ content: ev.answer });
+        } else if (mode === 'tool') {
+          // 工具调用块里不往正文里塞
+        } else if (mode === 'text') {
+          head({ content: ev.answer });
+        } else {
+          buf += ev.answer;
+          const kind = sniff(buf);
+          if (kind === 'text') {
+            mode = 'text';
+            head({ content: buf });
+            buf = '';
+          } else if (kind === 'tool') {
+            mode = 'tool';
+          }
+        }
       } else if (ev.event === 'agent_thought') {
         const t = ev.thought || ev.observation || '';
         if (t) head({ reasoning_content: t });
@@ -289,7 +336,23 @@ async function handleChat(req, res) {
         break;
       }
     }
-    CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
+    if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
+    if (useTools && mode === 'tool') {
+      const calls = parseToolCall(answer);
+      if (calls) {
+        log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
+        head({ tool_calls: toOpenAIToolCalls(calls) });
+        send(chunkOf(id, model, {}, 'tool_calls'));
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      // 说是工具调用但解析不出 JSON：把原文老老实实当正文发出去，别装成工具
+      log('warn', '看起来像工具调用但解析失败，按正文转发');
+      head({ content: answer });
+    } else if (useTools && buf && mode !== 'tool') {
+      head({ content: buf });
+    }
     head({});
     send(chunkOf(id, model, {}, 'stop'));
     res.write('data: [DONE]\n\n');
