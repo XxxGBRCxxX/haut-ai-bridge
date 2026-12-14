@@ -50,6 +50,9 @@ code{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding
       <div class="k">模型</div><div class="mono" id="model">—</div>
       <div class="k">端口</div><div class="mono" id="port">—</div>
       <div class="k">版本</div><div class="mono" id="ver">—</div>
+      <div class="k">上下文压缩</div><div class="mono" id="compress">—</div>
+      <div class="k">用量（估）</div><div class="mono" id="usage">—</div>
+      <div class="k">费用</div><div class="mono" id="cost">—</div>
     </div>
     <div class="row">
       <button class="ghost" id="refresh">刷新状态</button>
@@ -97,6 +100,14 @@ async function status(){
   $('#model').textContent = (j.models && j.models.length ? j.models.join(' · ') : j.model);
   $('#port').textContent = j.port ? (j.port + '（监听 ' + (j.host || '127.0.0.1') + '）') : '—';
   $('#ver').textContent = j.version ? ('v' + j.version) : '—';
+  const st = j.stats || {};
+  $('#compress').textContent = st.compressed
+    ? ('压缩 ' + st.compressed + ' 次，平均留下 ' + Math.round((st.compressRatio || 1) * 100) + '%')
+    : '还没触发（超过上限才压缩）';
+  $('#usage').textContent = (st.promptTokens || st.completionTokens)
+    ? ('输入 ' + st.promptTokens + ' / 输出 ' + st.completionTokens + ' tok（按字数估）')
+    : '本轮会话还没有请求';
+  $('#cost').textContent = '¥0（学校模型不按量计费）';
 }
 
 async function tick(){

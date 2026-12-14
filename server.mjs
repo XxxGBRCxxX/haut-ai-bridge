@@ -14,7 +14,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
-import { renderTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf } from './src/tools.mjs';
+import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens } from './src/tools.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
@@ -45,6 +45,7 @@ let TOOLS_WARNED = false; // tools 提示只打一次：文本协议垫片在工
 
 // ------------------------------------------------------------------ 日志
 const LOGS = [];
+const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0 };
 const MAX_LOG = 500;
 function log(level, msg) {
   const line = { t: Date.now(), level, msg: String(msg) };
@@ -178,7 +179,13 @@ async function handleChat(req, res) {
   let query = useTools
     ? renderTranscript(body.messages, tools, { forceTool, maxChars: MAX_QUERY })
     : toQuery(body.messages, !!st.conversationId);
-  if (query.length > MAX_QUERY) query = query.slice(query.length - MAX_QUERY);
+  stats.requests++;
+  if (query.length > MAX_QUERY) {
+    const c = compressTranscript(body.messages, tools, { maxChars: MAX_QUERY, forceTool });
+    log('info', `上下文压缩 ${c.stats.before} → ${c.stats.after} 字（提纲 ${c.stats.outlined} 条 / 全文 ${c.stats.kept} 条）`);
+    stats.compressed++; stats.beforeSum += c.stats.before; stats.afterSum += c.stats.after;
+    query = c.text;
+  }
   if (!query.trim()) return json(res, 400, { error: { message: 'messages 里没有用户内容' } });
 
   const model = body.model || MODEL_ID;
@@ -237,7 +244,30 @@ async function handleChat(req, res) {
   let msgId = '';
   let answer = '';
   let firstAt = 0;
-  let usage = null; // 上游 message_end 里若有 metadata.usage 就照抄，没有就回 0（不编）
+  let usage = null; // 上游 message_end 里若有 metadata.usage 就照抄；没有就按字数估一个（标 estimated）
+  const usageOut = (answerText) => {
+    if (usage) {
+      stats.promptTokens += usage.prompt_tokens || 0;
+      stats.completionTokens += usage.completion_tokens || 0;
+      return {
+        prompt_tokens: usage.prompt_tokens || 0,
+        completion_tokens: usage.completion_tokens || 0,
+        total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
+        prompt_tokens_details: { cached_tokens: 0 },
+      };
+    }
+    // 学校上游不报 usage：按字数估，明摆着是估算值（estimated: true），不冒充精确
+    const pt = estimateTokens(query);
+    const ct = estimateTokens(answerText || '');
+    stats.estimated++; stats.promptTokens += pt; stats.completionTokens += ct;
+    return {
+      prompt_tokens: pt,
+      completion_tokens: ct,
+      total_tokens: pt + ct,
+      prompt_tokens_details: { cached_tokens: 0 },
+      estimated: true,
+    };
+  };
 
   if (!wantStream) {
     for await (const ev of sseEvents(up)) {
@@ -267,7 +297,7 @@ async function handleChat(req, res) {
             finish_reason: 'tool_calls',
           },
         ],
-        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        usage: usageOut(''),
       });
     }
     return json(res, 200, {
@@ -276,13 +306,7 @@ async function handleChat(req, res) {
       created: Math.floor(Date.now() / 1000),
       model,
       choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
-      usage: usage
-        ? {
-            prompt_tokens: usage.prompt_tokens || 0,
-            completion_tokens: usage.completion_tokens || 0,
-            total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
-          }
-        : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      usage: usageOut(answer),
     });
   }
 
@@ -408,13 +432,7 @@ async function handleChat(req, res) {
         created: Math.floor(Date.now() / 1000),
         model,
         choices: [],
-        usage: usage
-          ? {
-              prompt_tokens: usage.prompt_tokens || 0,
-              completion_tokens: usage.completion_tokens || 0,
-              total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
-            }
-          : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        usage: usageOut(answer),
       });
     }
     res.write('data: [DONE]\n\n');
@@ -469,6 +487,15 @@ const server = http.createServer(async (req, res) => {
         version: VERSION,
         openaiPath: '/v1',
         listen: `http://${HOST}:${PORT}`,
+        stats: {
+          requests: stats.requests,
+          compressed: stats.compressed,
+          compressRatio: stats.beforeSum ? Number((stats.afterSum / stats.beforeSum).toFixed(3)) : 1,
+          promptTokens: stats.promptTokens,
+          completionTokens: stats.completionTokens,
+          estimatedBatches: stats.estimated,
+          cost: 0,
+        },
       });
     }
 

@@ -279,6 +279,40 @@ const B = `http://127.0.0.1:${APP}`;
   ok(text.includes('精简后成功'), 'rerank 报错后重试拿到正文', text.includes('精简后成功') ? 'yes' : text.slice(0, 120));
 }
 
+
+// 3j) 上下文压缩 + token 估算（纯函数）
+{
+  const { compressTranscript, estimateTokens } = await import('./src/tools.mjs');
+  const msgs = [{ role: 'system', content: '你是助手' }];
+  for (let i = 0; i < 60; i++) {
+    msgs.push({ role: 'user', content: '问题' + i + '：' + '细'.repeat(120) });
+    msgs.push({ role: 'assistant', content: '回答' + i + '：' + '说'.repeat(120) });
+  }
+  msgs.push({ role: 'user', content: '最后一句' });
+  const c = compressTranscript(msgs, [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }], { maxChars: 4000 });
+  ok(c.text.length <= 4000, '压缩后不超过上限', String(c.text.length));
+  ok(c.text.includes('你是助手'), '系统提示保留', 'ok');
+  ok(c.text.includes('最后一句'), '最后一条用户消息保留', 'ok');
+  ok(c.stats.outlined > 0, '有提纲条目', String(c.stats.outlined));
+  ok(c.stats.ratio < 1, '压缩比 < 1', c.stats.ratio.toFixed(3));
+  ok(estimateTokens('你好世界') === 4, '中文按字估 token', String(estimateTokens('你好世界')));
+  ok(estimateTokens('abcdefgh') === 2, '英文按 4 字符估', String(estimateTokens('abcdefgh')));
+}
+
+// 3k) usage：上游不报时按字数估，并标 estimated
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ stream: false, user: 'u-usage', messages: [{ role: 'user', content: '你好' }] }),
+  });
+  const j = await r.json();
+  const u = j.usage || {};
+  ok(u.prompt_tokens > 0, 'prompt_tokens 有值', JSON.stringify(u));
+  ok(u.estimated === true, '标了 estimated', String(u.estimated));
+  ok(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens === 0, 'cached_tokens=0', JSON.stringify(u.prompt_tokens_details));
+}
+
 // 4) 非流式 + 会话复用
 {
   const j = await (

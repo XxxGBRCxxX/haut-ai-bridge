@@ -80,6 +80,99 @@ export function forceToolOf(choice) {
   return name ? String(name) : null;
 }
 
+
+/** 粗估 token：中日韩按 1 字 1 token，其余按 4 字符 1 token（只是给客户端显示，不冒充精确值） */
+export function estimateTokens(text) {
+  const t = String(text || '');
+  let cjk = 0;
+  let other = 0;
+  for (const ch of t) {
+    if (/[\u3000-\u9fff\uff00-\uffef]/.test(ch)) cjk++;
+    else other++;
+  }
+  return Math.ceil(cjk + other / 4);
+}
+
+function outline(m) {
+  const text = str(m?.content).replace(/\s+/g, ' ').trim();
+  const head = m?.role === 'assistant' ? '助手' : m?.role === 'tool' ? '工具' : '用户';
+  return `· ${head}：${clip(text, 90)}`;
+}
+
+/**
+ * 上下文压缩：不是硬截断，而是「系统提示 + 最近若干轮全文 + 更早的压成提纲」。
+ * 返回 { text, stats }；stats.ratio 是压缩后/压缩前的字数比，给日志和控制台看。
+ */
+export function compressTranscript(messages, tools, opts = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const max = Number(opts.maxChars) || 32000;
+  const toolBlock = renderTools(tools);
+  const headParts = [];
+  if (toolBlock) headParts.push('[可用工具]\n' + toolBlock);
+
+  const sys = list.filter((m) => m?.role === 'system' || m?.role === 'developer').map(renderMessage).filter(Boolean);
+  let sysText = sys.join('\n\n');
+  const tailParts = [];
+  if (toolBlock) tailParts.push(TOOL_RULES);
+  if (opts.forceTool) {
+    tailParts.push(
+      opts.forceTool === true
+        ? '[强制要求] 这一轮必须调用工具，不要直接回答文字。'
+        : `[强制要求] 这一轮必须调用工具 ${opts.forceTool}，不要直接回答文字。`,
+    );
+  }
+  const fixedLen = headParts.join('\n\n').length + tailParts.join('\n\n').length;
+  const sysBudget = Math.max(800, Math.floor((max - fixedLen) * 0.3));
+  if (sysText.length > sysBudget) sysText = sysText.slice(0, sysBudget) + '\n[系统要求过长，后面已截断]';
+
+  const rest = list.filter((m) => m?.role !== 'system' && m?.role !== 'developer');
+  // 最后两条工具结果留在正文里，更早的只留一行提纲（工具结果通常最长、最过期）
+  let toolSeen = 0;
+  const normalized = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const m = rest[i];
+    if (m?.role === 'tool') {
+      toolSeen++;
+      if (toolSeen > 2) {
+        normalized.unshift({ role: 'assistant', content: `（更早的工具结果已折叠：${clip(str(m?.content), 60)}）` });
+        continue;
+      }
+    }
+    normalized.push(m);
+  }
+  normalized.reverse();
+
+  const baseLen = headParts.join('\n\n').length + sysText.length + tailParts.join('\n\n').length + 60;
+  const recent = [];
+  const older = [];
+  let used = baseLen;
+  for (let i = normalized.length - 1; i >= 0; i--) {
+    const piece = renderMessage(normalized[i]);
+    if (!piece) continue;
+    if (used + piece.length + 2 <= max) {
+      recent.unshift(piece);
+      used += piece.length + 2;
+    } else {
+      older.unshift(outline(normalized[i]));
+    }
+  }
+
+  const parts = [];
+  if (headParts.length) parts.push(headParts.join('\n\n'));
+  if (sysText) parts.push(sysText);
+  if (older.length) parts.push(`[较早的 ${older.length} 条对话（已压缩成提纲）]\n` + older.join('\n'));
+  if (recent.length) parts.push(recent.join('\n\n'));
+  if (tailParts.length) parts.push(tailParts.join('\n\n'));
+  let text = parts.join('\n\n');
+  if (text.length > max) text = text.slice(0, Math.floor(max * 0.25)) + '\n[…中段省略…]\n' + text.slice(text.length - Math.floor(max * 0.7));
+
+  const before = list.map((m) => str(m?.content).length).reduce((a, b) => a + b, 0);
+  return {
+    text,
+    stats: { before, after: text.length, outlined: older.length, kept: recent.length, ratio: before ? text.length / before : 1 },
+  };
+}
+
 /** 只留「系统要求 + 最后一条用户消息 + 工具规则」：上游被长文本打爆时的降级版 */
 export function compactTranscript(messages, tools) {
   const list = Array.isArray(messages) ? messages : [];
