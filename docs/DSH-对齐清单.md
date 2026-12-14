@@ -37,7 +37,7 @@
 **修法**：`toQuery` 改成调用 `renderTranscript`（不传 tools 时它也只会拼文本，不会多出工具清单）；
 或者至少把 `role==='tool'` 单独处理，并把 `slice(0,last)` 改成「按时间顺序全量渲染」。
 
-### 2. 图片被静默丢掉（带工具时更糟：整段 part 被 JSON 化）
+### 2. 图片被静默丢掉（带工具时更糟：整段 part 被 JSON 化）（**v1.7.0 已支持：上传后走 `files` 输入，实测模型能认出截图内容**）
 
 **现象（实测）**：`content` 是 `[{type:'text',text:'看图'}, {type:'image_url',image_url:{url:'data:image/png;base64,…'}}]` 时，
 上游 query 只有 `看图`。图片没了，也没告诉任何人「这里本来有图」。
@@ -48,9 +48,7 @@
 - 有工具时走 `renderMessage`，它用 `str(m.content)`（`src/tools.mjs:15`）→ **数组被 `JSON.stringify` 成整段 JSON**，
   base64 也会原样塞进 query、白烧 token。
 
-**修法**：抽一个 `contentText(c)` + `contentImages(c)`；文本照旧，图片改写成
-`[图片：已附 1 张，本通道不支持直接看图]`，并且**不要**把 base64 拼进 query。
-（真要支持看图，得走 DSN 的 `files` 上传 —— 那是另一件事，见 P2-3。）
+**v1.7.0 已做**：`contentText`/`contentImages` 拆开；图片经 `POST /api/files/upload` 上传后放进 `files:[{type:"image",transfer_method:"local_file",upload_file_id}]`，query 里只留 `[图片：N 张，随消息作为附件一起发送]`。实测 3/3 次模型认出了截图里的软件名与界面类型。
 
 ### 3. `developer` 角色被当成「之前的问题」
 

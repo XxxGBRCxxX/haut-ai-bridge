@@ -14,7 +14,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
-import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens } from './src/tools.mjs';
+import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens, contentImages } from './src/tools.mjs';
 import { cacheKey, hashKey, TtlLru, cacheable, prefixStats } from './src/cache.mjs';
 import { planOf, parseRetryAfter, backoffMs, shouldRetry, Gate } from './src/netguard.mjs';
 
@@ -60,7 +60,7 @@ const COMPAT = {
   tools: 'text-shim',
   tool_choice: 'auto|required|function',
   parallel_tool_calls: true,
-  vision: false,
+  vision: 'files-upload',
   max_tokens: 'client-side-truncate',
   finish_reason: ['stop', 'length', 'tool_calls'],
   reasoning_content: 'stream-only',
@@ -126,7 +126,8 @@ function toQuery(messages, hasConv) {
     (m) => m?.role === 'assistant' || m?.role === 'tool' || m?.role === 'developer' || m?.reasoning_content,
   );
   const users = list.filter((m) => m?.role === 'user').length;
-  if (hasConv && !rich && users <= 1) {
+  const hasImage = list.some((m) => contentImages(m?.content) > 0);
+  if (hasConv && !rich && !hasImage && users <= 1) {
     const last = [...list].reverse().find((m) => m?.role === 'user');
     return last ? contentOf(last) : '';
   }
@@ -261,6 +262,21 @@ async function handleChat(req, res) {
   const st = CONVS.get(user) || {};
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const maxOut = Number(body.max_tokens || body.max_completion_tokens) || 0;
+  // 图片：OpenAI 的 image_url(data:…) 解出来上传到学校，换成 DSN 的 files
+  const images = [];
+  for (const m of Array.isArray(body.messages) ? body.messages : []) {
+    const c = m?.content;
+    if (!Array.isArray(c)) continue;
+    for (const p of c) {
+      const url = String(p?.image_url?.url || p?.image_url || (p?.type === 'image' ? p?.data : '') || '');
+      if (url.startsWith('data:')) {
+        const m2 = /^data:([^;,]+);base64,(.*)$/s.exec(url);
+        if (m2) images.push({ mime: m2[1] || 'image/png', b64: m2[2] });
+      } else if (url) {
+        images.push({ mime: '', b64: '', note: '不是 data: URL' });
+      }
+    }
+  }
   const useTools = tools.length > 0;
   // 带工具时不用 Dify 的会话续接：把整轮对话（含工具结果）渲染成一段文本，状态由客户端持有
   const forceTool = useTools ? forceToolOf(body.tool_choice) : null;
@@ -286,6 +302,38 @@ async function handleChat(req, res) {
       log('warn', '附件上传异常，仍走内联压缩：' + e.message);
     }
   }
+  let fileCtxs = [];
+  if (images.length) {
+    const skipped = images.filter((x) => !x.b64);
+    if (skipped.length) log('warn', `有 ${skipped.length} 张图不是 data: URL（可能是 http 链接），这条通道传不过去，已跳过`);
+    let okCount = 0;
+    for (const img of images.filter((x) => x.b64).slice(0, 3)) {
+      const ext = /png/.test(img.mime) ? 'png' : /webp/.test(img.mime) ? 'webp' : /gif/.test(img.mime) ? 'gif' : 'jpg';
+      const buf = Buffer.from(img.b64, 'base64');
+      if (buf.length > 3 * 1024 * 1024) {
+        log('warn', `图片 ${Math.round(buf.length / 1024)}KB 超过 3MB，跳过`);
+        continue;
+      }
+      try {
+        const up = await uploadFile(buf, `image.${ext}`, img.mime || 'image/jpeg');
+        if (up.json?.id) {
+          fileCtxs.push({ type: 'image', transfer_method: 'local_file', upload_file_id: up.json.id });
+          okCount += 1;
+        } else {
+          log('warn', '图片上传没拿到 id：' + up.raw);
+        }
+      } catch (e) {
+        log('warn', '图片上传异常：' + e.message);
+      }
+    }
+    if (okCount) {
+      stats.images = (stats.images || 0) + okCount;
+      log('info', `随请求上传了 ${okCount} 张图（files 输入）`);
+      if (!query.trim()) query = '请看这几张图片。';
+    }
+  }
+  if (fileCtx) fileCtxs.push(fileCtx);
+
   if (!fileCtx && query.length > MAX_QUERY) {
     const c = compressTranscript(body.messages, tools, { maxChars: MAX_QUERY, forceTool });
     log('info', `上下文压缩 ${c.stats.before} → ${c.stats.after} 字（提纲 ${c.stats.outlined} 条 / 全文 ${c.stats.kept} 条）`);
@@ -320,7 +368,7 @@ async function handleChat(req, res) {
 
   // 本地回答缓存：只缓存「没有工具 + 温度 ≤ 0.3」的问法；命中就不打上游
   const cKey = hashKey(cacheKey({ model: body.model || MODEL_ID, messages: body.messages, tools, temperature: body.temperature }) + '|' + (st.conversationId || '') + '|' + affinity);
-  const mayCache = cacheable({ tools, temperature: body.temperature, stream: wantStream });
+  const mayCache = images.length === 0 && cacheable({ tools, temperature: body.temperature, stream: wantStream });
   if (mayCache) {
     const hitCached = CACHE.get(cKey);
     if (hitCached) {
@@ -381,7 +429,7 @@ async function handleChat(req, res) {
       teaching_task_ids: '',
       parent_message_id: st.parentMessageId || null,
       inputs: { online: online ? '是' : '否' },
-      files: fileCtx ? [fileCtx] : [],
+      files: fileCtxs,
     });
 
   // 每一次尝试一个 AbortController：连不上、上游一直不回、客户端先跑了，都要能收线
@@ -749,6 +797,7 @@ const server = http.createServer(async (req, res) => {
           promptTokens: stats.promptTokens,
           completionTokens: stats.completionTokens,
           estimatedBatches: stats.estimated,
+          images: stats.images || 0,
           cost: 0,
           cacheHits: stats.cacheHits || 0,
           cache: CACHE.stats(),

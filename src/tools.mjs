@@ -41,7 +41,7 @@ export function renderMessage(m) {
   const role = str(m?.role);
   const text = contentText(m?.content);
   const images = contentImages(m?.content);
-  const pic = images ? `[图片：${images} 张，本通道不支持直接看图]` : '';
+  const pic = images ? `[图片：${images} 张，随消息作为附件一起发送]` : '';
   const body = [text, pic].filter(Boolean).join('\n');
   if (role === 'tool') {
     const name = str(m?.name || m?.tool_call_id || 'tool');

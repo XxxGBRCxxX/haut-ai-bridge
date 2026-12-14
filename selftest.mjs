@@ -16,6 +16,13 @@ let bodies = [];
 
 let retryCount = 0;
 const mock = http.createServer(async (req, res) => {
+  if (String(req.url || '').startsWith('/api/files/upload')) {
+    let n = 0;
+    for await (const b of req) n += b.length;
+    res.writeHead(201, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'file-' + n, size: n }));
+    return;
+  }
   let raw = '';
   for await (const b of req) raw += b;
   const body = JSON.parse(raw || '{}');
@@ -526,6 +533,31 @@ const B = `http://127.0.0.1:${APP}`;
   const j = await (await fetch(B + '/v1/models')).json();
   const c = j.data?.[0]?.compat || {};
   ok(c.tools === 'text-shim' && c.vision === false, 'compat 摆在模型上', JSON.stringify(c));
+}
+
+// 16) 图片：上传后走 files 输入，query 里不留 base64；有图不缓存
+{
+  bodies = [];
+  const b64 = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64');
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'haut-ai',
+      stream: false,
+      messages: [{ role: 'user', content: [
+        { type: 'text', text: 'IMAGE_TEST' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,' + b64 } },
+      ] }],
+    }),
+  });
+  const j = await r.json();
+  const up = bodies.at(-1)?.body || {};
+  const files = Array.isArray(up.files) ? up.files : [];
+  ok(files.length === 1 && files[0].type === 'image' && String(files[0].upload_file_id || '').startsWith('file-'), '图片走 files 输入', JSON.stringify(files));
+  ok(!String(up.query || '').includes(b64), 'query 里没有 base64');
+  ok(/\[图片：1 张/.test(String(up.query || '')), 'query 里有图片标记', String(up.query || '').slice(0, 60));
+  ok(j.choices?.[0]?.message?.content !== undefined, '带图请求正常回包');
 }
 
 proc.kill();
