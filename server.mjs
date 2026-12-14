@@ -84,6 +84,7 @@ const COMPAT = {
   stop: 'non-stream',
   cors: true,
   legacy_completions: true,
+  responses: 'minimal(text+tool_calls, non-stream)',
   ignored_params: ['top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
 };
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0, chat: 0, stream: 0, toolRounds: 0, cacheHits: 0, cacheMisses: 0, upstreamErrors: 0, rateLimited: 0, msSum: 0, msCount: 0, since: Date.now() };
@@ -758,6 +759,31 @@ async function handleChat(req, res) {
     cutOff = true;
     return keep;
   };
+  // 流式 stop：留一个「回看窗口」，够长才放行 —— 这样跨分片的 stop 序列也能被砍掉
+  const stopSeqs = (Array.isArray(body.stop) ? body.stop : body.stop ? [body.stop] : []).filter((x) => typeof x === 'string' && x.length > 0);
+  const holdMax = stopSeqs.length ? Math.max(...stopSeqs.map((x) => x.length)) - 1 : 0;
+  let hold = '';
+  let stopHit = false;
+  const feedText = (t) => {
+    if (!t || stopHit) return '';
+    if (!stopSeqs.length) return maySend(t);
+    hold += t;
+    let cut = -1;
+    for (const seq of stopSeqs) {
+      const i = hold.indexOf(seq);
+      if (i >= 0 && (cut < 0 || i < cut)) cut = i;
+    }
+    if (cut >= 0) {
+      const out = hold.slice(0, cut);
+      hold = '';
+      stopHit = true;
+      return maySend(out);
+    }
+    if (hold.length <= holdMax) return '';
+    const out = hold.slice(0, hold.length - holdMax);
+    hold = hold.slice(hold.length - holdMax);
+    return maySend(out);
+  };
   try {
     while (true) {
       let earlyFail = '';
@@ -768,25 +794,26 @@ async function handleChat(req, res) {
         if (!firstAt) firstAt = Date.now();
         answer += ev.answer;
         if (!useTools) {
-          const piece = maySend(ev.answer);
+          const piece = feedText(ev.answer);
           if (piece) head({ content: piece });
         } else if (mode === 'tool') {
           // 工具调用块里不往正文里塞
         } else if (mode === 'text') {
-          const piece = maySend(ev.answer);
+          const piece = feedText(ev.answer);
           if (piece) head({ content: piece });
         } else {
           buf += ev.answer;
           const kind = sniff(buf);
           if (kind === 'text') {
             mode = 'text';
-            const piece = maySend(buf);
+            const piece = feedText(buf);
             if (piece) head({ content: piece });
             buf = '';
           } else if (kind === 'tool') {
             mode = 'tool';
           }
         }
+        if (stopHit) break;
       } else if (ev.event === 'agent_thought') {
         const t = ev.thought || ev.observation || '';
         if (t) head({ reasoning_content: t });
@@ -840,11 +867,25 @@ async function handleChat(req, res) {
       return;
     }
     if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
+    if (hold) {
+      const tailPiece = maySend(hold);
+      hold = '';
+      if (tailPiece) head({ content: tailPiece });
+    }
     if (useTools && mode === 'tool') {
       const calls = parseToolCall(answer);
       if (calls) {
         log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
-        head({ tool_calls: toOpenAIToolCalls(calls) });
+        const oa = toOpenAIToolCalls(calls);
+        for (const c of oa) {
+          head({ tool_calls: [{ index: c.index, id: c.id, type: 'function', function: { name: c.function.name, arguments: '' } }] });
+        }
+        for (const c of oa) {
+          const args = String(c.function.arguments || '');
+          for (let i = 0; i < args.length; i += 24) {
+            head({ tool_calls: [{ index: c.index, function: { arguments: args.slice(i, i + 24) } }] });
+          }
+        }
         send(chunkOf(id, model, {}, 'tool_calls'));
         res.write('data: [DONE]\n\n');
         res.end();
@@ -1052,6 +1093,85 @@ const server = http.createServer(async (req, res) => {
         return json(res, 404, { error: { message: 'model not found: ' + want, type: 'invalid_request_error' } });
       }
       return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, context_length: 32000, max_output_tokens: 2048, compat: COMPAT });
+    }
+    // 新版 Responses API：只做最小可用的一层（文本 + 工具垫片复用 chat），不装成 OpenAI 全集
+    if (p === '/v1/responses' && req.method === 'POST') {
+      if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {
+        return json(res, 401, { error: { message: 'bad proxy key', type: 'invalid_request_error' } });
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      let b = {};
+      try {
+        b = JSON.parse(raw || '{}');
+      } catch (e) {
+        return json(res, 400, { error: { message: '请求体不是 JSON：' + e.message, type: 'invalid_request_error' } });
+      }
+      const msgs = [];
+      if (typeof b.instructions === 'string' && b.instructions.trim()) msgs.push({ role: 'system', content: b.instructions });
+      const inp = b.input;
+      if (typeof inp === 'string') {
+        msgs.push({ role: 'user', content: inp });
+      } else if (Array.isArray(inp)) {
+        for (const item of inp) {
+          const role = item && item.role === 'developer' ? 'system' : (item && item.role) || 'user';
+          let text = '';
+          if (typeof item?.content === 'string') text = item.content;
+          else if (Array.isArray(item?.content)) {
+            text = item.content.map((c) => (typeof c === 'string' ? c : c?.text || '')).join('');
+          }
+          if (text) msgs.push({ role, content: text });
+        }
+      }
+      if (!msgs.length) {
+        return json(res, 400, { error: { message: 'input 是空的：给字符串或 [{role, content}]', type: 'invalid_request_error', param: 'input' } });
+      }
+      const chatBody = {
+        model: b.model || MODEL_ID,
+        messages: msgs,
+        stream: false,
+        tools: b.tools,
+        tool_choice: b.tool_choice,
+        max_tokens: b.max_output_tokens || b.max_tokens,
+        temperature: b.temperature,
+        user: b.user,
+        stop: b.stop,
+      };
+      const self = await fetch('http://127.0.0.1:' + PORT + '/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(chatBody),
+      });
+      const j = await self.json().catch(() => null);
+      if (!self.ok || !j) {
+        return json(res, self.status || 502, { error: { message: 'responses 转发失败', type: 'upstream_error' } });
+      }
+      const ch = j.choices?.[0] || {};
+      const text = ch.message?.content || '';
+      const rid = 'resp_' + Math.random().toString(36).slice(2, 12);
+      const payload = {
+        id: rid,
+        object: 'response',
+        created_at: Math.floor(Date.now() / 1000),
+        status: 'completed',
+        model: j.model || MODEL_ID,
+        output: [
+          {
+            id: 'msg_' + Math.random().toString(36).slice(2, 10),
+            type: 'message',
+            role: 'assistant',
+            status: 'completed',
+            content: [{ type: 'output_text', text, annotations: [] }],
+          },
+        ],
+        output_text: text,
+        usage: {
+          input_tokens: j.usage?.prompt_tokens || 0,
+          output_tokens: j.usage?.completion_tokens || 0,
+          total_tokens: j.usage?.total_tokens || 0,
+        },
+        // 工具调用原样带出来：客户端自己决定怎么用
+        ...(ch.message?.tool_calls ? { tool_calls: ch.message.tool_calls } : {}),
+      };
+      return json(res, 200, payload);
     }
     if (p === '/v1/completions' && req.method === 'POST') {
       if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {

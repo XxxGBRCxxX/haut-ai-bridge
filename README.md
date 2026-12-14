@@ -303,6 +303,17 @@ node selftest.mjs
 ## 许可
 
 MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。
+## 1.13.0（2026-12-14）
+
+把上一版如实列出的三条「没做」逐条做掉两条、第三条说明为什么不装：
+
+- **流式 `stop` 真截断了**：留一个 `maxStopLen-1` 字符的回看窗口（`feedText`），够长才放行，所以**跨分片**的 stop 序列也能砍；命中即 `break` 不再等上游吐完，`finish_reason` 仍是 `stop`。实测 `stop:["的"]` → `"…粮食学科为特色"`，`的` 没出现。
+- **工具调用改成增量 delta**：先一包给 `id`/`type`/`name` + 空 `arguments`，再把 `arguments` 按 24 字符一包发完（严格按 OpenAI 的 `delta.tool_calls[].function.arguments` 逐步拼）。实测真上游：2 包，拼起来 `{"path":"/tmp"}`。
+- **`/v1/responses`（最小可用）**：`instructions`→system、`input` 字符串或 `[{role,content}]`（`developer` 折成 system）、复用 chat 那条路；回 `object:"response"` + `output[].content[].type:"output_text"` + `output_text` + `usage{input_tokens,output_tokens,total_tokens}`，工具调用原样带出。流式与非流式两种**只做非流式**（传 `stream:true` 也回整包），`compat.responses` 写的就是 `non-stream`。
+- **`logprobs` 仍然 400**：学校上游不返回 token 概率，编一个出来就是假数据 —— 这条不该用「兼容」的名义糊过去。真需要只能等上游给。
+
+自检 117 → **126 项**（流式 stop 跨分片、增量工具 delta 多包与拼接、responses 三种形态）。
+
 ## 1.12.0（2026-12-14）
 
 对齐 OpenAI 兼容面的六处缺口（都是「声明了/客户端会用，但之前没真做」的）：

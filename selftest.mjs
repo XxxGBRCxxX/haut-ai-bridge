@@ -189,11 +189,14 @@ const B = `http://127.0.0.1:${APP}`;
   const text = await r.text();
   const lines = text.split('\n\n').map((s) => s.trim()).filter((s) => s.startsWith('data:')).map((s) => s.slice(5).trim()).filter((l) => l !== '[DONE]');
   const objs = lines.map((l) => { try { return JSON.parse(l); } catch { return {}; } });
-  const call = objs.flatMap((o) => o.choices?.[0]?.delta?.tool_calls || [])[0];
+  const deltas = objs.flatMap((o) => o.choices?.[0]?.delta?.tool_calls || []);
+  const call = deltas[0] || {};
+  const argsJoined = deltas.map((d) => d.function?.arguments || '').join('');
   const finish = objs.map((o) => o.choices?.[0]?.finish_reason).filter(Boolean).pop();
-  ok(!!call, '流式出 tool_calls', JSON.stringify(call || {}).slice(0, 160));
-  ok(call?.function?.name === 'file_list', '工具名', String(call?.function?.name));
-  ok(call?.function?.arguments === '{"path":"/tmp"}', '参数是 JSON 字符串', String(call?.function?.arguments));
+  ok(deltas.length > 1, '流式 tool_calls 是增量 delta（不止一包）', String(deltas.length));
+  ok(!!call, '流式出 tool_calls', JSON.stringify(call).slice(0, 160));
+  ok(call?.function?.name === 'file_list' && !!call?.id, '工具名与 id 在第一包', String(call?.function?.name));
+  ok(argsJoined === '{"path":"/tmp"}', '参数拼起来是 JSON 字符串', argsJoined);
   ok(finish === 'tool_calls', 'finish_reason=tool_calls', String(finish));
   const contentAll = objs.map((o) => o.choices?.[0]?.delta?.content || '').join('');
   ok(!contentAll.includes('tool'), '工具 JSON 没漏进正文', JSON.stringify(contentAll));
@@ -214,11 +217,12 @@ const B = `http://127.0.0.1:${APP}`;
       tools: [{ type: 'function', function: { name: 'file_list', parameters: { type: 'object' } } }],
     }),
   });
-  const j = await r.json().catch(() => ({}));
+  const j = await r.json().catch((e) => ({ parseError: String(e), status: r.status }));
+  if (j.parseError) console.log('DEBUG non-stream tool:', r.status, j.parseError);
   const sent = String(bodies.at(-1)?.body?.query || '');
   ok(sent.includes('[可用工具]') && sent.includes('file_list'), '工具说明进了 prompt', sent.slice(0, 80));
   ok(sent.includes('[工具结果'), '上一条工具结果进了 prompt', sent.includes('[工具结果') ? 'yes' : 'no');
-  ok(j?.choices?.[0]?.finish_reason === 'tool_calls', '非流式 finish=tool_calls', JSON.stringify(j?.choices?.[0]));
+  ok(j?.choices?.[0]?.finish_reason === 'tool_calls', '非流式 finish=tool_calls', JSON.stringify(j).slice(0, 300));
 }
 
 // 3e) 说像工具但 JSON 坏了：当正文转发，别装成工具
@@ -733,6 +737,43 @@ const B = `http://127.0.0.1:${APP}`;
   const r3 = await post({ model: 'haut-ai', user: 'par-tools2', stream: false, tools, messages: [{ role: 'user', content: 'TWOTOOLS' }] });
   const j3 = await r3.json();
   ok((j3.choices[0].message.tool_calls || []).length === 2, '默认允许多个工具调用', String((j3.choices[0].message.tool_calls || []).length));
+}
+
+
+// 25) 流式 stop：跨分片也要砍掉
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ stream: true, user: 'u-stop-stream', stop: ['DROP_ME'], messages: [{ role: 'user', content: 'STOPME' }] }),
+  });
+  const text = await r.text();
+  const objs = text.split('\n\n').map((s) => s.trim()).filter((s) => s.startsWith('data:')).map((s) => s.slice(5).trim()).filter((l) => l !== '[DONE]')
+    .map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+  const content = objs.map((o) => o.choices?.[0]?.delta?.content || '').join('');
+  const finish = objs.map((o) => o.choices?.[0]?.finish_reason).filter(Boolean).pop();
+  ok(content === '前半段', '流式 stop 把尾巴砍了', JSON.stringify(content));
+  ok(finish === 'stop', '流式 stop 的 finish 还是 stop', String(finish));
+}
+
+
+// 26) /v1/responses（最小可用的 Responses API）
+{
+  const r = await fetch(B + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', instructions: '你只回中文', input: '只回两个字：你好' }),
+  });
+  const j = await r.json();
+  ok(r.status === 200 && j.object === 'response', '/v1/responses 回 response', String(r.status));
+  ok(typeof j.output_text === 'string' && j.output_text.length > 0, 'output_text 有正文', String(j.output_text || '').slice(0, 40));
+  ok(j.output?.[0]?.content?.[0]?.type === 'output_text', 'output 结构是 message/output_text');
+  ok(j.usage && Number.isFinite(j.usage.input_tokens), 'usage 给 input_tokens', JSON.stringify(j.usage));
+  const r2 = await fetch(B + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input: [{ role: 'user', content: [{ type: 'input_text', text: '你好' }] }] }),
+  });
+  ok(r2.status === 200, '数组形态的 input 也认', String(r2.status));
+  const r3 = await fetch(B + '/v1/responses', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: '' }) });
+  ok(r3.status === 400, '空 input 明确 400', String(r3.status));
 }
 
 proc.kill();
