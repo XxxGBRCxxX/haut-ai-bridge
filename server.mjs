@@ -421,6 +421,15 @@ if (ENV.HAUT_FAKE_TOKEN) {
   cred = { token: ENV.HAUT_FAKE_TOKEN, consoleToken: ENV.HAUT_FAKE_TOKEN, appCode: 'app-test', user: { name: 'selftest' }, at: Date.now() };
   log('warn', 'HAUT_FAKE_TOKEN 已设置：用的是假票（仅自检）');
 }
+server.on('error', (e) => {
+  if (e && e.code === 'EADDRINUSE') {
+    log('error', `端口 ${PORT} 已经被占用了：可能桥已经在跑（先开 http://127.0.0.1:${PORT}/ 看看），`);
+    log('error', '要么关掉那一个，要么用 start.bat restart 让它接手。这次不启动，退出码 2。');
+    process.exit(2);
+  }
+  log('error', 'HTTP 服务出错：' + (e && e.message ? e.message : String(e)));
+  process.exit(1);
+});
 server.listen(PORT, HOST, () => {
   log('info', `控制台 http://127.0.0.1:${PORT}/`);
   log('info', `OpenAI 兼容 http://${HOST}:${PORT}/v1  （模型 ${MODEL_ID}${PROXY_KEY ? '，需要 Bearer' : '，不校验 key'}）`);

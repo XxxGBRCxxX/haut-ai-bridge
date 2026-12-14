@@ -3,6 +3,9 @@ chcp 65001 >nul
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
+set "PORT=8790"
+set "HOST=127.0.0.1"
+
 echo ============================================
 echo   工大 AI 桥 - 一键启动
 echo ============================================
@@ -21,11 +24,42 @@ if not defined NODE_EXE (
   pause
   exit /b 1
 )
-echo [1/2] Node: %NODE_EXE%
+echo [1/3] Node: %NODE_EXE%
 for /f "tokens=*" %%v in ('"%NODE_EXE%" -v') do echo        版本 %%v
 
-echo [2/2] 启动服务（关掉这个窗口 = 停止服务）
-start "" http://127.0.0.1:8790/
+rem ---- 先看端口有没有人占着（占着的多半就是上一次没关掉的桥）
+set "BUSY_PID="
+for /f "tokens=5" %%p in ('netstat -ano ^| findstr /r /c:"TCP.*:%PORT% .*LISTENING"') do if not defined BUSY_PID set "BUSY_PID=%%p"
+
+if defined BUSY_PID (
+  if /i "%~1"=="restart" (
+    echo [2/3] 端口 %PORT% 上有进程 !BUSY_PID!，按 restart 要求先关掉它
+    taskkill /PID !BUSY_PID! /F >nul 2>&1
+    timeout /t 1 /nobreak >nul
+    set "BUSY_PID="
+  ) else (
+    echo [2/3] 端口 %PORT% 已经被进程 !BUSY_PID! 占着，不再重复启动
+    powershell -NoProfile -Command "try{(Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 'http://%HOST%:%PORT%/health').StatusCode}catch{0}" > "%TEMP%\haut_bridge_health.txt"
+    set /p HEALTH=<"%TEMP%\haut_bridge_health.txt"
+    del "%TEMP%\haut_bridge_health.txt" >nul 2>&1
+    if "!HEALTH!"=="200" (
+      echo        探到 /health = 200，说明桥已经在跑，直接打开控制台
+      if not "%HAUT_NO_BROWSER%"=="1" start "" http://%HOST%:%PORT%/
+      echo.
+      echo 要换新版本再跑，双击 start.bat 时带上 restart：
+      echo     start.bat restart
+      pause
+      exit /b 0
+    )
+    echo        但 /health 探不通：占着 %PORT% 的是别的程序
+    echo        先把它关掉，或者改 server.mjs 里的 PORT，再启动
+    pause
+    exit /b 2
+  )
+)
+
+echo [3/3] 启动服务（关掉这个窗口 = 停止服务）
+if not "%HAUT_NO_BROWSER%"=="1" start "" http://%HOST%:%PORT%/
 "%NODE_EXE%" server.mjs
 echo.
 echo 服务已退出（退出码 %ERRORLEVEL%）
