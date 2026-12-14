@@ -68,6 +68,7 @@ function applyStop(text, stop) {
 const COMPAT = {
   chat_completions: true,
   stream: true,
+  stream_default: false,
   stream_options_usage: true,
   tools: 'text-shim',
   tool_choice: 'auto|required|function',
@@ -87,6 +88,7 @@ const COMPAT = {
   responses: 'minimal(text+tool_calls, stream-events)',
   ignored_params: ['top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
   ignored_header: 'x-haut-ignored-params（本次请求里被忽略的参数，逗号分隔）',
+  system_fingerprint: true,
   unsupported_endpoints: ['/v1/embeddings', '/v1/audio/*', '/v1/images/*'],
 };
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0, chat: 0, stream: 0, toolRounds: 0, cacheHits: 0, cacheMisses: 0, upstreamErrors: 0, rateLimited: 0, msSum: 0, msCount: 0, since: Date.now() };
@@ -250,11 +252,15 @@ function cutToTokens(text, limit) {
   return { text: t.slice(0, lo), truncated: true };
 }
 
+// DSH 会读 system_fingerprint（它用来判断后端有没有换实现）：给一个稳定的指纹，不随请求变
+const FP = 'fp_haut_' + String(VERSION).replace(/[^0-9a-z]/gi, '_');
+
 const chunkOf = (id, model, delta, finish = null) => ({
   id,
   object: 'chat.completion.chunk',
   created: Math.floor(Date.now() / 1000),
   model,
+  system_fingerprint: FP,
   choices: [{ index: 0, delta, finish_reason: finish }],
 });
 
@@ -266,6 +272,8 @@ function ignoredParamsOf(body) {
   if (b.presence_penalty != null && Number(b.presence_penalty) !== 0) out.push('presence_penalty');
   if (b.frequency_penalty != null && Number(b.frequency_penalty) !== 0) out.push('frequency_penalty');
   if (b.seed != null) out.push('seed');
+  // DSH 会带 reasoning_effort；学校上游没有「思考档位」这个概念，照实点名
+  if (typeof b.reasoning_effort === 'string' && b.reasoning_effort && b.reasoning_effort !== 'medium') out.push('reasoning_effort');
   if (b.logit_bias != null) out.push('logit_bias');
   return out;
 }
@@ -471,7 +479,9 @@ async function handleChat(req, res) {
   if (!query.trim()) return json(res, 400, { error: { message: 'messages 里没有用户内容' } });
 
   const model = body.model || MODEL_ID;
-  const wantStream = body.stream !== false;
+  // OpenAI 的语义是「没写 stream 就是非流式」；以前默认流式，浏览器里直接 f12 打一下就拿到 SSE，
+  // 跟官方行为对不上，这一版按官方来（要流式就显式 stream: true）。
+  const wantStream = body.stream === true;
 
   const online = !!(body.online ?? body.web_search ?? false);
 
@@ -518,6 +528,7 @@ async function handleChat(req, res) {
         object: 'chat.completion',
         created: Math.floor(Date.now() / 1000),
         model: MODEL_ID,
+        system_fingerprint: FP,
         choices: [
           {
             index: 0,
@@ -529,7 +540,7 @@ async function handleChat(req, res) {
       };
       if (!wantStream) return json(res, 200, done);
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
-      const delta = { id: done.id, object: 'chat.completion.chunk', created: done.created, model: MODEL_ID, choices: [{ index: 0, delta: { role: 'assistant', content: hitTr.text }, finish_reason: null }] };
+      const delta = { id: done.id, object: 'chat.completion.chunk', created: done.created, model: MODEL_ID, system_fingerprint: FP, choices: [{ index: 0, delta: { role: 'assistant', content: hitTr.text }, finish_reason: null }] };
       res.write(`data: ${JSON.stringify(delta)}\n\n`);
       res.write(`data: ${JSON.stringify({ ...delta, choices: [{ index: 0, delta: {}, finish_reason: hitTr.truncated ? 'length' : 'stop' }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ ...delta, choices: [], usage: usageHit })}\n\n`);
@@ -740,6 +751,7 @@ async function handleChat(req, res) {
       object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
       model,
+      system_fingerprint: FP,
       choices,
       usage: usageOut(cutToTokens(answer || '', maxOut).text),
     });
@@ -924,6 +936,7 @@ async function handleChat(req, res) {
         object: 'chat.completion.chunk',
         created: Math.floor(Date.now() / 1000),
         model,
+        system_fingerprint: FP,
         choices: [],
         usage: usageOut(cutToTokens(answer, maxOut).text),
       });
@@ -1411,6 +1424,7 @@ function responsesInputToMessages(inp, instructions) {
         object: 'text_completion',
         created: Math.floor(Date.now() / 1000),
         model: MODEL_ID,
+        system_fingerprint: FP,
         choices: [{ index: 0, text, finish_reason: fake?.choices?.[0]?.finish_reason || 'stop' }],
         usage: fake?.usage || null,
       });

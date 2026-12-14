@@ -928,6 +928,25 @@ for (const p of ['/v1/embeddings', '/v1/audio/speech', '/v1/images/generations']
   ok(typeof c.ignored_header === 'string' && Array.isArray(c.unsupported_endpoints), 'compat 里有 ignored_header 与 unsupported_endpoints');
 }
 
+
+// 36) DSH 会读的字段：system_fingerprint（非流式 + 每个流式块）与 reasoning_effort 点名
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', messages: [{ role: 'user', content: 'hi' }], reasoning_effort: 'high' }),
+  });
+  const j = await r.json();
+  ok(/^fp_haut_/.test(j.system_fingerprint || ''), '非流式带 system_fingerprint', j.system_fingerprint);
+  ok((r.headers.get('x-haut-ignored-params') || '').includes('reasoning_effort'), 'reasoning_effort 被点名', r.headers.get('x-haut-ignored-params') || '');
+  const rs = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  const t = await rs.text();
+  const chunks = t.split('\n\n').filter((x) => x.startsWith('data: {')).map((x) => JSON.parse(x.slice(6)));
+  ok(chunks.length > 0 && chunks.every((c) => /^fp_haut_/.test(c.system_fingerprint || '')), '每个流式块都带同一个指纹', chunks.map((c) => (c.system_fingerprint || 'none') + '/' + Object.keys(c).length).join(','));
+}
+
 proc.kill();
 mock.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');

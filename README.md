@@ -303,6 +303,16 @@ node selftest.mjs
 ## 许可
 
 MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。
+## 1.18.0（2026-12-14）
+
+**两件对齐 DSH / 官方语义的事**：
+
+1. **`stream` 的默认值改回 `false`**（以前是 `body.stream !== false`，即不写就流式）。官方 OpenAI 的语义是「不写就是非流式」，DSH 每次都会显式带 `stream: true`，所以对它没有影响；受影响的是**用 curl / 浏览器随手打一下**的场景 —— 以前拿到一坨 SSE，现在拿到 JSON。真要流式就写 `"stream": true`。`compat.stream_default: false` 记着这件事。
+2. **补 `system_fingerprint`**：DSH 会读这个字段判断后端实现有没有换。统一给 `fp_haut_<版本号>`（不随请求变），**非流式响应、每个流式块、`stream_options.include_usage` 的尾块、缓存命中路径、`/v1/completions`** 五处都带上（少一处就等于没说）。
+3. `reasoning_effort` 归进「接受了但做不到」：DSH 会带它，学校上游没有思考档位这个概念 —— 非 `medium` 时进 `x-haut-ignored-params`。
+
+自检 151 → **154 项**（非流式指纹、每个流式块同一个指纹、`reasoning_effort` 点名）。**这一版有一个行为变化，客户端如果要旧默认值必须显式 `stream: true`**。
+
 ## 1.17.0（2026-12-14）
 
 **把「接受了但做不到」的东西摆到明面上**，不再让客户端以为参数生效了：
