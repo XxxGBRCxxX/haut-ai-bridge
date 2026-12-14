@@ -545,6 +545,7 @@ async function handleChat(req, res) {
 
   if (!wantStream) {
     for await (const ev of sseEvents(up)) {
+      if (process.env.HAUT_DEBUG === '1') log('step', 'ev ' + JSON.stringify(ev).slice(0, 300));
       if (ev.event === 'message' && typeof ev.answer === 'string') answer += ev.answer;
       if (ev.conversation_id) convId = ev.conversation_id;
       if (ev.message_id) msgId = ev.message_id;

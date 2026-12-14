@@ -48,7 +48,7 @@
 - 有工具时走 `renderMessage`，它用 `str(m.content)`（`src/tools.mjs:15`）→ **数组被 `JSON.stringify` 成整段 JSON**，
   base64 也会原样塞进 query、白烧 token。
 
-**v1.7.0 已做**：`contentText`/`contentImages` 拆开；图片经 `POST /api/files/upload` 上传后放进 `files:[{type:"image",transfer_method:"local_file",upload_file_id}]`，query 里只留 `[图片：N 张，随消息作为附件一起发送]`。实测 3/3 次模型认出了截图里的软件名与界面类型。
+**v1.7.0 已做**：`contentText`/`contentImages` 拆开；图片经 `POST /api/files/upload` 上传后放进 `files:[{type:"image",transfer_method:"local_file",upload_file_id}]`，query 里只留 `[图片：N 张，随消息作为附件一起发送]`。实测 5/6 次模型认出了截图里的软件名（Reqable 登录页）；query 里的标记写成「已作为附件发送，请直接看图回答，不要说看不到图片」时最稳 —— 写「不支持看图」会让模型顺着这句话自我否定。
 
 ### 3. `developer` 角色被当成「之前的问题」
 
