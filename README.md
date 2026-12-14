@@ -46,6 +46,10 @@ DeepSeek Harness / Cherry Studio / Open WebUI / LobeChat 都是这个填法。�
 | `MAP_BASE` | `https://mapp.haut.edu.cn` | 移动端 CAS |
 | `HAUT_BASE` | `https://chat.haut.edu.cn/api/chat-messages` | 上游对话接口，自检时指到假服务 |
 | `HAUT_FAKE_TOKEN` | 空 | 灌一张假票（只给 `selftest.mjs` 用） |
+| `HAUT_CONNECT_MS` | `20000` | 上游多少毫秒内没给出响应头就算连不上（夹在 1s~120s） |
+| `HAUT_UPSTREAM_MS` | `180000` | 一次上游请求的整体上限，到点主动收线（夹在 5s~900s） |
+| `HAUT_MAX_CONCURRENT` | `4` | 同时打到上游的上限；满了直接回 429，不排队（夹在 1~32） |
+| `HAUT_MAX_RETRIES` | `2` | 429/502/503/504 与网络层失败的重试次数（0~5） |
 
 ## 协议（这一层是本项目的核心）
 
@@ -179,6 +183,32 @@ DSH 这类客户端会先看「这个供应商有没有 Key」，**没有就根�
 
 控制台新增「本地缓存」「前缀复用」两行，`/api/status.stats` 里有 `cache.hits/misses/hitRate/size` 与
 `prefix.matchedChars/freshChars/reuse`。
+
+
+## 上游保护：超时 / 重试 / 并发闸（v1.5.0）
+
+学校这台上游会**慢**、会**忙**、会在流里吐半句就断。以前桥只会干等和直白报错，现在这三件事各有各的判断：
+
+| 情况 | 桥怎么做 | 客户端看到什么 |
+| --- | --- | --- |
+| 连不上 / 20 秒没响应头 | 退避后重试（最多 `HAUT_MAX_RETRIES` 次） | 最终失败时 502 `upstream_error`，正文带真实原因 |
+| 429 / 502 / 503 / 504 | 先看 `Retry-After`（秒数或 HTTP 日期都认），没有就 600ms 起步的指数退避 + 确定性抖动 | 重试成功就正常回；失败照抄状态 |
+| 401 / 403 | **不重试** | 清票 + 401 `authentication_error`，让人重登 |
+| 一次请求超过 180 秒 | 主动 abort 上游 | 流里补一条 error chunk 再 `[DONE]` |
+| 客户端先断了 | 立刻 abort 上游 | —— |
+| 同时在飞超过 4 条 | 如实拒，**不排队** | 429 `rate_limit_error` + `Retry-After: 3`，正文写清「在跑几条 / 上限几条」 |
+
+判据全在 `src/netguard.mjs`（纯逻辑，不碰 fetch 与定时器）：`parseRetryAfter`、`backoffMs`、`classifyStatus`、`shouldRetry`、`planOf`、`Gate`。
+自检里 18 条钉着它们（`Retry-After` 秒/日期/离谱值、退避单调与上限、401 不重试、429 重试、次数上限、越界环境变量被夹住、闸满拒单与 release）。
+
+`/api/status` 现在多报两块：
+
+```json
+{ "gate": { "active": 0, "peak": 2, "rejected": 0, "maxConcurrent": 4 },
+  "plan": { "connectMs": 20000, "overallMs": 180000, "maxRetries": 2 } }
+```
+
+**做不到的**：桥不替客户端排队（排队只会把超时堆到客户端头上）；`Retry-After` 只当建议，不会为了它突破整体上限。
 
 ## 已知边界（先说清楚，免得白等）
 

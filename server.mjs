@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
 import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens } from './src/tools.mjs';
 import { cacheKey, hashKey, TtlLru, cacheable, prefixStats } from './src/cache.mjs';
+import { planOf, parseRetryAfter, backoffMs, shouldRetry, Gate } from './src/netguard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
@@ -32,6 +33,8 @@ const VERSION = (() => {
   }
 })();
 const CREDS_FILE = path.join(HERE, '.creds.json');
+const PLAN = planOf(process.env);
+const GATE = new Gate({ maxConcurrent: PLAN.maxConcurrent, maxQueue: PLAN.maxQueue });
 
 const CFG = {
   base: (ENV.HAUT_BASE || AI_HOST).replace(/\/+$/, ''),
@@ -307,27 +310,86 @@ async function handleChat(req, res) {
       return res.end();
     }
   }
-  const openUpstream = (q) =>
-    fetch(CFG.base + CFG.chatPath, {
-      method: 'POST',
-      headers: upstreamHeaders(),
-      body: JSON.stringify({
-        response_mode: 'streaming',
-        conversation_id: useTools ? '' : st.conversationId || '',
-        query: q,
-        teaching_task_ids: '',
-        parent_message_id: st.parentMessageId || null,
-        inputs: { online: online ? '是' : '否' },
-        files: fileCtx ? [fileCtx] : [],
-      }),
+  const slot = GATE.enter();
+  if (!slot.ok) {
+    log('warn', `并发满（${GATE.stats().active}/${GATE.stats().maxConcurrent}），这一条如实拒掉`);
+    res.setHeader('retry-after', '3');
+    return json(res, 429, {
+      error: {
+        message: `桥现在同时有 ${GATE.stats().active} 条在跑（上限 ${GATE.stats().maxConcurrent}），这一条没接：${GATE.stats().rejected} 次拒单`,
+        type: 'rate_limit_error',
+      },
     });
-  let up;
-  try {
-    up = await openUpstream(query);
-  } catch (e) {
-    log('error', '上游连不上：' + e.message);
-    return json(res, 502, { error: { message: '上游连不上：' + e.message, type: 'upstream_error' } });
   }
+  res.once('close', slot.release);
+
+  const bodyFor = (q) =>
+    JSON.stringify({
+      response_mode: 'streaming',
+      conversation_id: useTools ? '' : st.conversationId || '',
+      query: q,
+      teaching_task_ids: '',
+      parent_message_id: st.parentMessageId || null,
+      inputs: { online: online ? '是' : '否' },
+      files: fileCtx ? [fileCtx] : [],
+    });
+
+  // 每一次尝试一个 AbortController：连不上、上游一直不回、客户端先跑了，都要能收线
+  let abortCtl = null;
+  const attemptOnce = async (q) => {
+    const ac = new AbortController();
+    abortCtl = ac;
+    const connectTimer = setTimeout(() => ac.abort(new Error(`上游 ${PLAN.connectMs}ms 没给出响应头`)), PLAN.connectMs);
+    try {
+      const r = await fetch(CFG.base + CFG.chatPath, {
+        method: 'POST',
+        headers: upstreamHeaders(),
+        body: bodyFor(q),
+        signal: ac.signal,
+      });
+      return r;
+    } finally {
+      clearTimeout(connectTimer);
+    }
+  };
+
+  // 429/502/503/504 与网络层失败：按退避重试；401/403 不重试（重试只会再撞一次）
+  let up = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= PLAN.maxRetries; attempt += 1) {
+    try {
+      up = await attemptOnce(query);
+      if (up.ok) break;
+      const kind = up.status;
+      const ra = parseRetryAfter(up.headers.get('retry-after'));
+      if (!shouldRetry(kind, attempt, PLAN.maxRetries)) break;
+      const wait = backoffMs(attempt, ra);
+      log('warn', `上游 ${kind}，${wait}ms 后重试（第 ${attempt + 1}/${PLAN.maxRetries} 次）`);
+      await up.text().catch(() => '');
+      await new Promise((r) => setTimeout(r, wait));
+      up = null;
+    } catch (e) {
+      lastErr = e;
+      if (!shouldRetry(0, attempt, PLAN.maxRetries)) break;
+      const wait = backoffMs(attempt);
+      log('warn', `上游连不上（${e.message}），${wait}ms 后重试（第 ${attempt + 1}/${PLAN.maxRetries} 次）`);
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  if (!up) {
+    const msg = lastErr ? lastErr.message : '多次重试仍未拿到响应';
+    log('error', '上游连不上：' + msg);
+    return json(res, 502, { error: { message: '上游连不上：' + msg, type: 'upstream_error' } });
+  }
+  // 客户端提前断开：把上游也撤掉，别让上游替一个没人听的连接继续算
+  res.once('close', () => { try { abortCtl?.abort(new Error('客户端已断开')); } catch {} });
+  // 整体上限：上游可以吐得很慢，但不能无限期占着一条连接
+  const overallTimer = setTimeout(() => {
+    log('warn', `上游超过 ${PLAN.overallMs}ms 还没完，主动收线`);
+    try { abortCtl?.abort(new Error(`上游整体超过 ${PLAN.overallMs}ms`)); } catch {}
+  }, PLAN.overallMs);
+  res.once('close', () => clearTimeout(overallTimer));
+  res.once('finish', () => clearTimeout(overallTimer));
   if (!up.ok) {
     const txt = await up.text().catch(() => '');
     log('error', `上游 ${up.status}：${redact(txt).slice(0, 200)}`);
@@ -495,7 +557,7 @@ async function handleChat(req, res) {
         const small = compactTranscript(body.messages, tools);
         log('warn', `上游插件报错（${earlyFail.slice(0, 90)}），改用精简上下文重试（${small.length} 字）`);
         try {
-          up = await openUpstream(small);
+          up = await attemptOnce(small);
         } catch (e) {
           log('error', '重试也连不上：' + e.message);
           break;
@@ -597,6 +659,8 @@ const server = http.createServer(async (req, res) => {
         models: [MODEL_ID],
         base: CFG.base,
         logs: LOGS.length,
+        gate: GATE.stats(),
+        plan: { connectMs: PLAN.connectMs, overallMs: PLAN.overallMs, maxRetries: PLAN.maxRetries },
         port: PORT,
         host: HOST,
         version: VERSION,

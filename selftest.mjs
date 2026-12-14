@@ -396,6 +396,47 @@ const B = `http://127.0.0.1:${APP}`;
   ok(j.data?.[0]?.id === 'haut-ai', '/v1/models', JSON.stringify(j));
 }
 
+
+// 8) 上游保护：超时计划、退避、并发闸（纯逻辑，不联网）
+{
+  const { parseRetryAfter, backoffMs, classifyStatus, shouldRetry, planOf, Gate } = await import('./src/netguard.mjs');
+  ok(parseRetryAfter('3') === 3000, 'Retry-After 秒数翻译成毫秒', parseRetryAfter('3'));
+  ok(parseRetryAfter('') === 0 && parseRetryAfter('-1') === 0, '认不出的 Retry-After 回 0');
+  const dateMs = parseRetryAfter(new Date(Date.now() + 5000).toUTCString());
+  ok(dateMs > 1000 && dateMs <= 5000, 'Retry-After 也认 HTTP 日期', dateMs);
+  ok(parseRetryAfter('999999') === 600000, '离谱的 Retry-After 夹到 10 分钟', parseRetryAfter('999999'));
+
+  const b0 = backoffMs(0), b1 = backoffMs(1), b2 = backoffMs(2);
+  ok(b0 < b1 && b1 < b2, '退避随次数变长', `${b0}/${b1}/${b2}`);
+  ok(backoffMs(9) <= 8000, '退避不超过上限', backoffMs(9));
+  ok(backoffMs(0, 5000) === 5000, '有 Retry-After 就听它的', backoffMs(0, 5000));
+
+  ok(classifyStatus(401) === 'auth' && classifyStatus(403) === 'auth', '票的问题不重试');
+  ok(classifyStatus(429) === 'retry' && classifyStatus(503) === 'retry', '429/503 值得再试');
+  ok(classifyStatus(400) === 'fatal' && classifyStatus(404) === 'fatal', '400/404 别试');
+  ok(shouldRetry(429, 0, 2) === true && shouldRetry(429, 2, 2) === false, '重试次数有上限');
+  ok(shouldRetry(0, 0, 2) === true, '网络层失败也重试');
+
+  const pl = planOf({ HAUT_MAX_CONCURRENT: '0', HAUT_CONNECT_MS: '10' });
+  ok(pl.maxConcurrent === 1 && pl.connectMs === 1000, '越界的并发/超时被夹住', JSON.stringify(pl));
+
+  const g = new Gate({ maxConcurrent: 1 });
+  const a = g.enter();
+  ok(a.ok === true, '第一个进得去');
+  const b = g.enter();
+  ok(b.ok === false && b.reason === 'busy', '满员如实拒', JSON.stringify(b));
+  a.release();
+  ok(g.stats().active === 0 && g.enter().ok === true, 'release 之后能再进');
+  ok(g.stats().rejected === 1, '拒单被记账', JSON.stringify(g.stats()));
+}
+
+// 9) 状态页带并发闸
+{
+  const j = await (await fetch(B + '/api/status')).json();
+  ok(j.gate && typeof j.gate.active === 'number', '/api/status 报并发闸', JSON.stringify(j.gate));
+  ok(j.plan && j.plan.overallMs > 0, '/api/status 报超时计划', JSON.stringify(j.plan));
+}
+
 proc.kill();
 mock.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
