@@ -39,10 +39,13 @@ export function renderTools(tools) {
 /** 一条消息 → 纯文本（assistant 的 tool_calls 与 tool 的返回值都要能看见） */
 export function renderMessage(m) {
   const role = str(m?.role);
-  const text = str(m?.content);
+  const text = contentText(m?.content);
+  const images = contentImages(m?.content);
+  const pic = images ? `[图片：${images} 张，本通道不支持直接看图]` : '';
+  const body = [text, pic].filter(Boolean).join('\n');
   if (role === 'tool') {
     const name = str(m?.name || m?.tool_call_id || 'tool');
-    return `[工具结果 ${name}]\n${text}`;
+    return `[工具结果 ${name}]\n${body}`;
   }
   if (role === 'assistant') {
     const calls = Array.isArray(m?.tool_calls) ? m.tool_calls : [];
@@ -54,12 +57,27 @@ export function renderMessage(m) {
           return `${name}(${args})`;
         })
         .join('、');
-      return `[之前的工具调用]\n${rendered}${text ? '\n' + text : ''}`;
+      return `[之前的工具调用]\n${rendered}${body ? '\n' + body : ''}`;
     }
-    return `[之前的回答]\n${text}`;
+    return `[之前的回答]\n${body}`;
   }
-  if (role === 'system') return `[系统要求]\n${text}`;
-  return `[用户]\n${text}`;
+  if (role === 'system' || role === 'developer') return `[系统要求]\n${body}`;
+  return `[用户]\n${body}`;
+}
+
+/** 把 OpenAI 的 content（字符串或 part 数组）取成纯文本；图片不取 base64。 */
+export function contentText(c) {
+  if (typeof c === 'string') return c;
+  if (!Array.isArray(c)) return '';
+  return c
+    .map((p) => (typeof p === 'string' ? p : p?.type === 'text' ? p.text || '' : ''))
+    .join('');
+}
+
+/** content 里带了几张图（image_url / image / input_image 都算）。 */
+export function contentImages(c) {
+  if (!Array.isArray(c)) return 0;
+  return c.filter((p) => p && typeof p === 'object' && /image/.test(str(p.type))).length;
 }
 
 export const TOOL_RULES = `[工具使用规则]

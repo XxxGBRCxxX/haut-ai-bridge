@@ -9,7 +9,7 @@
 
 ---
 
-## P0：会让 DSH 的「工具 + 历史」这一套走不通
+## P0：会让 DSH 的「工具 + 历史」这一套走不通（**v1.6.0 已全修，自检 10 条钉着**）
 
 ### 1. 不带工具时，历史里的工具结果被整条丢掉
 
@@ -65,7 +65,7 @@
 
 ## P1：能用，但和 DSH 的期望不一致
 
-### 4. `max_tokens` / `max_completion_tokens` 被忽略
+### 4. `max_tokens` / `max_completion_tokens` 被忽略（**v1.6.0 已修：截断 + `finish_reason:'length'`**）
 
 **证据**：`server.mjs` 里搜不到这两个词；实测上游 body 的键只有
 `response_mode / conversation_id / query / teaching_task_ids / parent_message_id / inputs / files`。
@@ -74,14 +74,14 @@
 **修法**：桥侧截断（按 token 估算把 `answer` 砍到上限并标 `finish_reason:'length'`），
 或者在 `/v1/models` 里声明 `maxTokens`，让 DSH 自己收敛。
 
-### 5. `/v1/models` 只给了 id/name，没有上下文窗口
+### 5. `/v1/models` 只给了 id/name，没有上下文窗口（**v1.6.0 已补 `context_window/max_output_tokens`**）
 
 **证据**：`server.mjs` 的 `MODELS` 只有 `id/name`（`/v1/models` 与 `/v1/models/:id` 都走它）。
 
 **影响**：DSH 拿不到 `contextWindow/maxTokens` 就按默认值算，压缩时机不准。
 **修法**：加 `contextWindow`（`HAUT_MAX_QUERY` 能说明一部分，但那是字符数，不是 token）与 `maxTokens`（估算值），字段名按 pi-ai 的 `context_window/max_output_tokens` 也一并给。
 
-### 6. `stream_options.include_usage` 只做了「有没有」的一半
+### 6. `stream_options.include_usage` 只做了「有没有」的一半（**v1.6.0 已把前缀命中的 token 填进 `cached_tokens`**）
 
 **证据**：实测最后一块是
 
@@ -94,7 +94,7 @@
 **修法**：桥知道自己命中了几条缓存（`cache.mjs` 里本来就有），把 `cached_tokens` 填成命中条目的估算 token；
 `estimated` 保留没问题，但要保证 DSH 不认识时被忽略（它是额外字段，安全）。
 
-### 7. 没有 `finish_reason: 'length'`
+### 7. 没有 `finish_reason: 'length'`（**v1.6.0 已修**）
 
 **证据**：`server.mjs` 里只出现 `'stop'` 与 `'tool_calls'`（`grep finish_reason`）。
 **影响**：被截断的回答在 DSH 里看起来像「正常说完」。
@@ -142,7 +142,7 @@ DSH 的 `requiresReasoningContentOnAssistantMessages` 打开时要求历史里�
 
 ---
 
-## 建议的动手顺序
+## 动手顺序（1–4 已在 v1.6.0 落地）
 
 1. **P0-1**：`toQuery` 并到 `renderTranscript`（一处改动，工具历史立刻能用）。
 2. **P0-2**：图片 part 显式标记、别把 base64 塞进 query。

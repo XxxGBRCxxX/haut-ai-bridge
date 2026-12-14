@@ -105,18 +105,12 @@ const contentOf = (m) => {
 
 function toQuery(messages, hasConv) {
   const list = Array.isArray(messages) ? messages : [];
-  let last = -1;
-  for (let i = list.length - 1; i >= 0; i--) if (list[i]?.role === 'user') { last = i; break; }
-  if (last < 0) return '';
-  const q = contentOf(list[last]);
-  if (hasConv) return q;
-  const parts = [];
-  for (const m of list.slice(0, last)) {
-    const c = contentOf(m);
-    if (!c) continue;
-    parts.push(m.role === 'system' ? `[系统要求]\n${c}` : m.role === 'assistant' ? `[之前的回答]\n${c}` : `[之前的问题]\n${c}`);
+  if (hasConv) {
+    const last = [...list].reverse().find((m) => m?.role === 'user');
+    return last ? contentOf(last) : '';
   }
-  return parts.length ? parts.join('\n\n') + '\n\n[现在的问题]\n' + q : q;
+  // 没有工具也要按同一套规则渲染：工具结果、developer、图片标记都不能丢
+  return renderTranscript(list, [], {});
 }
 
 function upstreamHeaders() {
@@ -198,6 +192,20 @@ async function* sseEvents(resp) {
   }
 }
 
+/** 按 token 上限截断正文；截到了就告诉调用方（好报 finish_reason:'length'）。 */
+function cutToTokens(text, limit) {
+  const t = String(text || '');
+  if (!limit || estimateTokens(t) <= limit) return { text: t, truncated: false };
+  let lo = 0;
+  let hi = t.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (estimateTokens(t.slice(0, mid)) <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  return { text: t.slice(0, lo), truncated: true };
+}
+
 const chunkOf = (id, model, delta, finish = null) => ({
   id,
   object: 'chat.completion.chunk',
@@ -219,6 +227,7 @@ async function handleChat(req, res) {
   const user = typeof body.user === 'string' && body.user ? body.user : 'default';
   const st = CONVS.get(user) || {};
   const tools = Array.isArray(body.tools) ? body.tools : [];
+  const maxOut = Number(body.max_tokens || body.max_completion_tokens) || 0;
   const useTools = tools.length > 0;
   // 带工具时不用 Dify 的会话续接：把整轮对话（含工具结果）渲染成一段文本，状态由客户端持有
   const forceTool = useTools ? forceToolOf(body.tool_choice) : null;
@@ -254,6 +263,7 @@ async function handleChat(req, res) {
 
   const model = body.model || MODEL_ID;
   const wantStream = body.stream !== false;
+
   const online = !!(body.online ?? body.web_search ?? false);
 
   const t0 = Date.now();
@@ -292,19 +302,26 @@ async function handleChat(req, res) {
         estimated: true,
         cached: true,
       };
+      const hitTr = cutToTokens(hitCached.answer || '', maxOut);
       const done = {
         id: 'chatcmpl-' + Math.random().toString(36).slice(2, 8),
         object: 'chat.completion',
         created: Math.floor(Date.now() / 1000),
         model: MODEL_ID,
-        choices: [{ index: 0, message: { role: 'assistant', content: hitCached.answer || '', ...(hitCached.toolCalls ? { tool_calls: hitCached.toolCalls } : {}) }, finish_reason: hitCached.toolCalls ? 'tool_calls' : 'stop' }],
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: hitTr.text, ...(hitCached.toolCalls ? { tool_calls: hitCached.toolCalls } : {}) },
+            finish_reason: hitCached.toolCalls ? 'tool_calls' : hitTr.truncated ? 'length' : 'stop',
+          },
+        ],
         usage: usageHit,
       };
       if (!wantStream) return json(res, 200, done);
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
-      const delta = { id: done.id, object: 'chat.completion.chunk', created: done.created, model: MODEL_ID, choices: [{ index: 0, delta: { role: 'assistant', content: hitCached.answer || '' }, finish_reason: null }] };
+      const delta = { id: done.id, object: 'chat.completion.chunk', created: done.created, model: MODEL_ID, choices: [{ index: 0, delta: { role: 'assistant', content: hitTr.text }, finish_reason: null }] };
       res.write(`data: ${JSON.stringify(delta)}\n\n`);
-      res.write(`data: ${JSON.stringify({ ...delta, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...delta, choices: [{ index: 0, delta: {}, finish_reason: hitTr.truncated ? 'length' : 'stop' }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ ...delta, choices: [], usage: usageHit })}\n\n`);
       res.write('data: [DONE]\n\n');
       return res.end();
@@ -420,6 +437,7 @@ async function handleChat(req, res) {
   let answer = '';
   let firstAt = 0;
   let usage = null; // 上游 message_end 里若有 metadata.usage 就照抄；没有就按字数估一个（标 estimated）
+  const prefixTok = ps && ps.matched ? estimateTokens(String(st.lastQuery || '').slice(0, ps.matched)) : 0;
   const usageOut = (answerText) => {
     if (usage) {
       stats.promptTokens += usage.prompt_tokens || 0;
@@ -428,7 +446,7 @@ async function handleChat(req, res) {
         prompt_tokens: usage.prompt_tokens || 0,
         completion_tokens: usage.completion_tokens || 0,
         total_tokens: usage.total_tokens || (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
-        prompt_tokens_details: { cached_tokens: 0 },
+        prompt_tokens_details: { cached_tokens: prefixTok },
       };
     }
     // 学校上游不报 usage：按字数估，明摆着是估算值（estimated: true），不冒充精确
@@ -439,7 +457,7 @@ async function handleChat(req, res) {
       prompt_tokens: pt,
       completion_tokens: ct,
       total_tokens: pt + ct,
-      prompt_tokens_details: { cached_tokens: 0 },
+      prompt_tokens_details: { cached_tokens: prefixTok },
       estimated: true,
     };
   };
@@ -475,14 +493,21 @@ async function handleChat(req, res) {
         usage: usageOut(''),
       });
     }
+    const tr = cutToTokens(answer, maxOut);
     if (mayCache && answer) CACHE.put(cKey, { answer, toolCalls: null });
     return json(res, 200, {
       id,
       object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
       model,
-      choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
-      usage: usageOut(answer),
+      choices: [
+        {
+          index: 0,
+          message: { role: 'assistant', content: tr.text },
+          finish_reason: tr.truncated ? 'length' : 'stop',
+        },
+      ],
+      usage: usageOut(tr.text),
     });
   }
 
@@ -504,6 +529,21 @@ async function handleChat(req, res) {
   let mode = null; // null=还没看够；'text' 直接往外发；'tool' 憋着等 JSON
   let buf = '';
   let attempt = 0;
+  let sentChars = 0;
+  let cutOff = false;
+  const budgetChars = maxOut ? Math.max(16, Math.floor(maxOut * 1.7)) : 0;
+  const maySend = (piece) => {
+    if (!budgetChars) return piece;
+    if (cutOff) return '';
+    if (sentChars + piece.length <= budgetChars) {
+      sentChars += piece.length;
+      return piece;
+    }
+    const keep = piece.slice(0, Math.max(0, budgetChars - sentChars));
+    sentChars += keep.length;
+    cutOff = true;
+    return keep;
+  };
   try {
     while (true) {
       let earlyFail = '';
@@ -514,17 +554,20 @@ async function handleChat(req, res) {
         if (!firstAt) firstAt = Date.now();
         answer += ev.answer;
         if (!useTools) {
-          head({ content: ev.answer });
+          const piece = maySend(ev.answer);
+          if (piece) head({ content: piece });
         } else if (mode === 'tool') {
           // 工具调用块里不往正文里塞
         } else if (mode === 'text') {
-          head({ content: ev.answer });
+          const piece = maySend(ev.answer);
+          if (piece) head({ content: piece });
         } else {
           buf += ev.answer;
           const kind = sniff(buf);
           if (kind === 'text') {
             mode = 'text';
-            head({ content: buf });
+            const piece = maySend(buf);
+            if (piece) head({ content: piece });
             buf = '';
           } else if (kind === 'tool') {
             mode = 'tool';
@@ -600,7 +643,7 @@ async function handleChat(req, res) {
       head({ content: buf });
     }
     head({});
-    send(chunkOf(id, model, {}, 'stop'));
+    send(chunkOf(id, model, {}, cutOff ? 'length' : 'stop'));
     if (body.stream_options && body.stream_options.include_usage) {
       send({
         id,
@@ -608,7 +651,7 @@ async function handleChat(req, res) {
         created: Math.floor(Date.now() / 1000),
         model,
         choices: [],
-        usage: usageOut(answer),
+        usage: usageOut(cutToTokens(answer, maxOut).text),
       });
     }
     if (mayCache && answer) CACHE.put(cKey, { answer, toolCalls: null });
@@ -767,7 +810,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---- OpenAI 兼容
     if (p === '/v1/models') {
-      return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut' }] });
+      return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048 }] });
     }
     // 有些客户端会先 GET /v1/models/<id> 探模型；回了它就不用等超时再试
     if (p.startsWith('/v1/models/') && req.method === 'GET') {
@@ -775,7 +818,7 @@ const server = http.createServer(async (req, res) => {
       if (want !== MODEL_ID) {
         return json(res, 404, { error: { message: 'model not found: ' + want, type: 'invalid_request_error' } });
       }
-      return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut' });
+      return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048 });
     }
     if (p === '/v1/chat/completions' && req.method === 'POST') {
       if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {

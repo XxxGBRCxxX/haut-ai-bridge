@@ -437,6 +437,54 @@ const B = `http://127.0.0.1:${APP}`;
   ok(j.plan && j.plan.overallMs > 0, '/api/status 报超时计划', JSON.stringify(j.plan));
 }
 
+// 10) DSH 对齐：工具结果 / developer / 图片 / 截断
+{
+  bodies = [];
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'haut-ai',
+      stream: false,
+      messages: [
+        { role: 'developer', content: 'DEV_RULE' },
+        { role: 'user', content: [
+          { type: 'text', text: '看图 IMG_MARK' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,QUJDREVGRw==' } },
+        ] },
+        { role: 'assistant', content: '好的' },
+        { role: 'tool', tool_call_id: 'call_9', content: 'TOOL_RESULT_9' },
+      ],
+    }),
+  });
+  const j = await r.json();
+  const q = String(bodies.at(-1)?.body?.query || '');
+  ok(q.includes('[系统要求]') && q.includes('DEV_RULE'), 'developer 当系统要求', q.slice(0, 80));
+  ok(q.includes('[工具结果 call_9]') && q.includes('TOOL_RESULT_9'), '工具结果进上下文', q.slice(-120));
+  ok(q.includes('IMG_MARK') && /\[图片：1 张/.test(q), '图片只留标记，不丢正文', q);
+  ok(!q.includes('QUJDREVGRw'), '图片 base64 不进 query');
+  ok(j.choices?.[0]?.message?.content !== undefined, '这种请求也能正常回包');
+}
+
+// 11) max_tokens 截断 → finish_reason: length
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: false, max_tokens: 1, messages: [{ role: 'user', content: '随便说点什么' }] }),
+  });
+  const j = await r.json();
+  ok(j.choices?.[0]?.finish_reason === 'length', '截断时报 length', JSON.stringify(j.choices?.[0]?.finish_reason));
+  ok((j.choices?.[0]?.message?.content || '').length <= 2, '正文被截短', String(j.choices?.[0]?.message?.content || '').length);
+}
+
+// 12) /v1/models 带上下文窗口
+{
+  const j = await (await fetch(B + '/v1/models')).json();
+  const m = j.data?.[0] || {};
+  ok(m.context_window > 0 && m.max_output_tokens > 0, '模型带 context_window/max_output_tokens', JSON.stringify(m));
+}
+
 proc.kill();
 mock.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');

@@ -20,7 +20,8 @@ const mock = http.createServer(async (req, res) => {
   lastQuery = String(lastBody.query || '');
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`);
-  send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '收到' });
+  const answer = lastQuery.includes('长文') ? '字'.repeat(600) : '收到';
+  send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer });
   send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
   res.end();
 });
@@ -116,6 +117,25 @@ const show = (title, v) => console.log(`\n### ${title}\n${typeof v === 'string' 
 {
   await post({ model: 'haut-ai', stream: false, stop: ['END'], top_p: 0.5, n: 2, messages: [{ role: 'user', content: '停' }] });
   show('上游 body 的键（含 stop/top_p/n?）', Object.keys(lastBody || {}));
+}
+
+// 5) 截断：max_tokens 很小 + 上游给长文 → 非流式应 finish_reason=length，流式末块也应是 length
+{
+  const r = await post({ model: 'haut-ai', stream: false, max_tokens: 20, messages: [{ role: 'user', content: '长文' }] });
+  const j = JSON.parse(r.text);
+  show('非流式：finish_reason / 正文长度', { finish: j.choices?.[0]?.finish_reason, len: (j.choices?.[0]?.message?.content || '').length });
+}
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, max_tokens: 20, messages: [{ role: 'user', content: '长文' }] }),
+  });
+  const text = await r.text();
+  const chunks = text.split('\n\n').filter((x) => x.trim());
+  const fin = chunks.map((c) => { try { return JSON.parse(c.slice(6)).choices?.[0]?.finish_reason; } catch { return null; } }).filter(Boolean);
+  const textLen = chunks.reduce((n, c) => { try { const d = JSON.parse(c.slice(6)); return n + ((d.choices?.[0]?.delta?.content) || '').length; } catch { return n; } }, 0);
+  show('流式：finish_reason 序列 / 正文长度', { fin, textLen });
 }
 
 proc.kill();

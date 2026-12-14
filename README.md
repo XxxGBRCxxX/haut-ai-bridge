@@ -7,6 +7,16 @@
 - 日志里票会被自动打码（`redact()`），控制台 1.5 秒轮询刷新
 - 支不支持工具调用？**不支持**：工大 AI 那边只是普通对话接口，这里只翻译流式/非流式文本
 
+## 1.6.0（2026-12-14）
+
+- **DSH 对齐**（清单见 `docs/DSH-对齐清单.md`）：
+  - 不带工具时也按同一套规则渲染 —— 历史里的 `tool` 结果、`developer` 角色不再丢；
+  - 图片 part 只留 `[图片：N 张，本通道不支持直接看图]` 标记，不再把 base64 塞进 query；
+  - `max_tokens/max_completion_tokens` 真截断，截了报 `finish_reason:"length"`（流式同样）；
+  - `/v1/models` 补 `context_window/max_output_tokens`；
+  - `usage.prompt_tokens_details.cached_tokens` 填真实前缀命中（原来恒 0）。
+- 自检 62 → 72 项（新增 10 条对齐用例）；另加 `probe_dsh.mjs` 探针看真实翻出来的 query。
+
 ## 一键启动
 
 Windows：双击 **`start.bat`**（会自动找 node、打开 <http://127.0.0.1:8790/>、再起服务）。
