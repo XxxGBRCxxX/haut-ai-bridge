@@ -71,7 +71,7 @@ const COMPAT = {
   content_filter: false,
   ignored_params: ['stop', 'top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
 };
-const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0 };
+const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0, chat: 0, stream: 0, toolRounds: 0, cacheHits: 0, cacheMisses: 0, upstreamErrors: 0, rateLimited: 0, msSum: 0, msCount: 0, since: Date.now() };
 const MAX_LOG = 500;
 function log(level, msg) {
   const line = { t: Date.now(), level, msg: String(msg) };
@@ -268,6 +268,9 @@ async function handleChat(req, res) {
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const maxOut = Number(body.max_tokens || body.max_completion_tokens) || 0;
   const useTools = tools.length > 0;
+  stats.chat += 1;
+  if (body.stream) stats.stream += 1;
+  if (useTools) stats.toolRounds += 1;
   const forceTool = useTools ? forceToolOf(body.tool_choice) : null;
   let fileCtx = null;
   let query = useTools
@@ -461,10 +464,11 @@ async function handleChat(req, res) {
   const mayCache = images.length === 0 && cacheable({ tools, temperature: body.temperature, stream: wantStream });
   if (mayCache) {
     const hitCached = CACHE.get(cKey);
+    if (!hitCached) stats.cacheMisses += 1;
     if (hitCached) {
       const pt = estimateTokens(query);
       log('info', `本地缓存命中（省掉一次上游调用，约 ${pt} tok）`);
-      stats.cacheHits = (stats.cacheHits || 0) + 1;
+      stats.cacheHits += 1;
       const usageHit = {
         prompt_tokens: pt,
         completion_tokens: estimateTokens(hitCached.answer || ''),
@@ -566,6 +570,7 @@ async function handleChat(req, res) {
   }
   if (!up) {
     const msg = lastErr ? lastErr.message : '多次重试仍未拿到响应';
+    stats.upstreamErrors += 1;
     log('error', '上游连不上：' + msg);
     return json(res, 502, { error: { message: '上游连不上：' + msg, type: 'upstream_error' } });
   }
@@ -851,6 +856,7 @@ async function handleChat(req, res) {
       'info',
       `chat ← ${answer.length} 字 / 首字 ${firstAt ? firstAt - t0 + 'ms' : '—'} / 总 ${Date.now() - t0}ms`,
     );
+    stats.msSum += Date.now() - t0; stats.msCount += 1;
   } catch (e) {
     log('error', '流中断：' + e.message);
     try {
@@ -961,6 +967,12 @@ const server = http.createServer(async (req, res) => {
       if (!cred?.token) return json(res, 401, { error: { message: '还没登录' } });
       const up = await uploadFile(Buffer.from(j.contentBase64, 'base64'), j.name || 'file.bin', j.mime || 'application/octet-stream');
       return json(res, up.status, up.json || { error: { message: up.raw } });
+    }
+
+    if (p === '/api/stats') {
+      const st = await import('./src/stats.mjs');
+      const now = Date.now();
+      return json(res, 200, Object.assign({}, st.summary(stats, now), { line: st.line(stats, now), note: st.cacheNote(stats) }));
     }
 
     if (p === '/api/logs') {

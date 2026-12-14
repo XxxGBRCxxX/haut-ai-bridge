@@ -666,6 +666,26 @@ const B = `http://127.0.0.1:${APP}`;
   ok(q.includes('FRAME_TEST'), '用户消息还在');
 }
 
+
+// 23) 桥自己的账本（纯逻辑 + 端点）
+{
+  const st = await import('./src/stats.mjs');
+  const s0 = st.emptyStats(1000);
+  ok(st.line(s0, 2000) === '还没有请求过来', '没请求时账本不吹牛');
+  const s1 = st.record(s0, { chat: 2, stream: 1, cacheHits: 1, cacheMisses: 3, promptTokens: 900, completionTokens: 120, msSum: 4000, msCount: 2 });
+  const m1 = st.summary(s1, 61_000);
+  ok(m1.cacheRate === 25, '命中率按 1/4 算 = 25%', String(m1.cacheRate));
+  ok(m1.avgMs === 2000, '平均耗时 4000/2', String(m1.avgMs));
+  ok(m1.uptimeMin === 1, '运行分钟数从 since 算', String(m1.uptimeMin));
+  ok(/请求 2 次/.test(st.line(s1, 61_000)), '账本一行话有请求数');
+  const s2 = st.record(s0, { toolRounds: 3 });
+  ok(st.cacheNote(s2).includes('工具模式'), '工具模式解释 0 命中');
+  const r = await fetch(B + '/api/stats');
+  const j = await r.json();
+  ok(r.status === 200 && typeof j.line === 'string', '/api/stats 有账本一行话', String(r.status));
+  ok(Number.isFinite(j.chat) && j.cacheRate >= 0, '/api/stats 字段是数字');
+}
+
 proc.kill();
 mock.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
