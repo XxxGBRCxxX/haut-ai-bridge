@@ -16,6 +16,11 @@ let bodies = [];
 
 let retryCount = 0;
 const mock = http.createServer(async (req, res) => {
+  if (String(req.url || '') === '/img.png') {
+    res.writeHead(200, { 'content-type': 'image/png' });
+    res.end(Buffer.from('89504e470d0a1a0a', 'hex'));
+    return;
+  }
   if (String(req.url || '').startsWith('/api/files/upload')) {
     let n = 0;
     for await (const b of req) n += b.length;
@@ -67,7 +72,7 @@ const mock = http.createServer(async (req, res) => {
 mock.listen(MOCK);
 
 const proc = spawn(process.execPath, ['server.mjs'], {
-  env: { ...process.env, PORT: String(APP), HAUT_BASE: `http://127.0.0.1:${MOCK}`, HAUT_FAKE_TOKEN: 'fake-web' },
+  env: { ...process.env, PORT: String(APP), HAUT_BASE: `http://127.0.0.1:${MOCK}`, HAUT_FAKE_TOKEN: 'fake-web', HAUT_ALLOW_PRIVATE_IMG: '1' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 // 等「控制台 …」那一行（那行是在 listen 回调里打的），别抢跑
@@ -558,6 +563,92 @@ const B = `http://127.0.0.1:${APP}`;
   ok(!String(up.query || '').includes(b64), 'query 里没有 base64');
   ok(/\[图片：1 张/.test(String(up.query || '')), 'query 里有图片标记', String(up.query || '').slice(0, 60));
   ok(j.choices?.[0]?.message?.content !== undefined, '带图请求正常回包');
+}
+
+// 17) 附件：document 走 files；query 里有附件名
+{
+  bodies = [];
+  const b64 = Buffer.from('hello attachment').toString('base64');
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'haut-ai',
+      stream: false,
+      messages: [{ role: 'user', content: [
+        { type: 'text', text: '看附件 DOC_TEST' },
+        { type: 'file', file: { filename: 'a.txt', file_data: 'data:text/plain;base64,' + b64 } },
+      ] }],
+    }),
+  });
+  const j = await r.json();
+  const up = bodies.at(-1)?.body || {};
+  const files = Array.isArray(up.files) ? up.files : [];
+  ok(files.some((f) => f.type === 'document'), '附件走 document 输入', JSON.stringify(files));
+  ok(String(up.query || '').includes('a.txt'), 'query 里有附件名', String(up.query || '').slice(-80));
+  ok(j.choices?.[0]?.message?.content !== undefined, '带附件请求正常回包');
+}
+
+// 18) http 图片：先下载再上传
+{
+  bodies = [];
+  await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'haut-ai',
+      stream: false,
+      messages: [{ role: 'user', content: [
+        { type: 'text', text: 'IMG_URL_TEST' },
+        { type: 'image_url', image_url: { url: 'http://127.0.0.1:' + MOCK + '/img.png' } },
+      ] }],
+    }),
+  });
+  const up = bodies.at(-1)?.body || {};
+  const files = Array.isArray(up.files) ? up.files : [];
+  ok(files.some((f) => f.type === 'image'), 'http 图片被下载并上传', JSON.stringify(files));
+}
+
+// 19) response_format → 提示词约束
+{
+  bodies = [];
+  await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: false, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: 'JSON_TEST' }] }),
+  });
+  const q = String(bodies.at(-1)?.body?.query || '');
+  ok(q.includes('[输出格式要求]') && /JSON/.test(q), 'JSON 模式追加约束', q.slice(-80));
+}
+
+// 20) n>1：非流式采两次；流式拒
+{
+  bodies = [];
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: false, n: 2, messages: [{ role: 'user', content: 'N_TEST' }] }),
+  });
+  const j = await r.json();
+  ok(j.choices?.length === 2, 'n=2 回两条', JSON.stringify(j.choices?.length));
+  ok(bodies.filter((b) => String(b.body.query).includes('N_TEST')).length === 2, 'n=2 真的问了两遍上游');
+  const r2 = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, n: 2, messages: [{ role: 'user', content: 'N_STREAM' }] }),
+  });
+  ok(r2.status === 400, 'n>1 + stream 明确拒绝', String(r2.status));
+}
+
+// 21) logprobs 明确拒绝
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: false, logprobs: true, messages: [{ role: 'user', content: 'LP' }] }),
+  });
+  const j = await r.json();
+  ok(r.status === 400 && j.error?.param === 'logprobs', 'logprobs 明确拒绝', String(r.status));
 }
 
 proc.kill();

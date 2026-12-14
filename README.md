@@ -7,6 +7,17 @@
 - 日志里票会被自动打码（`redact()`），控制台 1.5 秒轮询刷新
 - 支不支持工具调用？**不支持**：工大 AI 那边只是普通对话接口，这里只翻译流式/非流式文本
 
+## 1.8.0（2026-12-14）
+
+- **附件**：`file` / `input_file` / `document` part（`data:` URL，≤3 个、单个 ≤8MB）上传后以 `files` 的 `document` 类型随消息发出；query 里只留 `[附件：paper.pdf]`。实测 266KB 的课程论文 PDF：模型准确说出主题与要点。
+- **http(s) 图片**：`image_url` 是链接时先下载（8s 超时、≤3MB、只收 `image/*`），再走同一条上传路；内网地址（127./10./192.168./169.254./172.16-31/::1）默认挡掉，`HAUT_ALLOW_PRIVATE_IMG=1` 才放行（自检用）。实测 GitHub 头像链接 → 「动漫/二次元风格」。
+- **JSON 模式**：`response_format=json_object|json_schema` 转成 query 末尾的 `[输出格式要求] 只输出合法 JSON…`（schema 截 1500 字）。实测返回 `{"name":"明途守护",…}`。
+- **n=1..4**：非流式按次数真正重发上游，回 n 条 `choices`；`stream:true` 配 `n>1` 直接 400（OpenAI 同样如此）。实测 n=2 回两条（内容相同——学校那边对同一问句基本给同一个答案，不冒充「两次独立采样」）。
+- **logprobs**：明确 400 `param:'logprobs'`（上游不返回概率，不编）。
+- `compat` 补 `response_format`/`n`/`logprobs:false`/`content_filter:false`/`ignored_params`（`stop`、`top_p`、`presence_penalty`、`frequency_penalty`、`seed`… 收了但不生效，如实写在能力表里）；`/api/status` 加 `docs`/`jsonMode`。
+- 自检 **99 项**（新增 12 条：附件、http 图、JSON、n、logprobs）。
+- 踩坑：替换图片收集块时误删了 `useTools/forceTool/fileCtx/query` 的声明，流式全 500（`query is not defined`）；补回后恢复。
+
 ## 1.7.1（2026-12-14）
 
 - 图片标记改成「已作为附件发送，请直接看图回答，不要说看不到图片」——写「不支持看图」时模型会顺着这句话自我否定（实测：改前 1/2 次答「我看不到图」，改后 2/2 次直接认出 Reqable 登录页）。

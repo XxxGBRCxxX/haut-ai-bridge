@@ -14,7 +14,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
-import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens, contentImages } from './src/tools.mjs';
+import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens, contentImages, contentFileNames } from './src/tools.mjs';
 import { cacheKey, hashKey, TtlLru, cacheable, prefixStats } from './src/cache.mjs';
 import { planOf, parseRetryAfter, backoffMs, shouldRetry, Gate } from './src/netguard.mjs';
 
@@ -65,6 +65,11 @@ const COMPAT = {
   finish_reason: ['stop', 'length', 'tool_calls'],
   reasoning_content: 'stream-only',
   session_affinity: 'cache-key',
+  response_format: 'json|json_schema(prompt-约束)',
+  n: '1..4 (stream:false)',
+  logprobs: false,
+  content_filter: false,
+  ignored_params: ['stop', 'top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
 };
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0 };
 const MAX_LOG = 500;
@@ -126,7 +131,7 @@ function toQuery(messages, hasConv) {
     (m) => m?.role === 'assistant' || m?.role === 'tool' || m?.role === 'developer' || m?.reasoning_content,
   );
   const users = list.filter((m) => m?.role === 'user').length;
-  const hasImage = list.some((m) => contentImages(m?.content) > 0);
+  const hasImage = list.some((m) => contentImages(m?.content) > 0 || contentFileNames(m?.content).length > 0);
   if (hasConv && !rich && !hasImage && users <= 1) {
     const last = [...list].reverse().find((m) => m?.role === 'user');
     return last ? contentOf(last) : '';
@@ -262,28 +267,72 @@ async function handleChat(req, res) {
   const st = CONVS.get(user) || {};
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const maxOut = Number(body.max_tokens || body.max_completion_tokens) || 0;
-  // 图片：OpenAI 的 image_url(data:…) 解出来上传到学校，换成 DSN 的 files
-  const images = [];
-  for (const m of Array.isArray(body.messages) ? body.messages : []) {
-    const c = m?.content;
-    if (!Array.isArray(c)) continue;
-    for (const p of c) {
-      const url = String(p?.image_url?.url || p?.image_url || (p?.type === 'image' ? p?.data : '') || '');
-      if (url.startsWith('data:')) {
-        const m2 = /^data:([^;,]+);base64,(.*)$/s.exec(url);
-        if (m2) images.push({ mime: m2[1] || 'image/png', b64: m2[2] });
-      } else if (url) {
-        images.push({ mime: '', b64: '', note: '不是 data: URL' });
-      }
-    }
-  }
   const useTools = tools.length > 0;
-  // 带工具时不用 Dify 的会话续接：把整轮对话（含工具结果）渲染成一段文本，状态由客户端持有
   const forceTool = useTools ? forceToolOf(body.tool_choice) : null;
   let fileCtx = null;
   let query = useTools
     ? renderTranscript(body.messages, tools, { forceTool, maxChars: MAX_QUERY })
     : toQuery(body.messages, !!st.conversationId);
+
+  // 图片 / 附件：OpenAI 的 image_url / file part 解出来上传到学校，换成 DSN 的 files
+  const images = [];
+  const docs = [];
+  const dataUrl = (u) => {
+    const m = /^data:([^;,]+);base64,(.*)$/s.exec(String(u || ''));
+    return m ? { mime: m[1], b64: m[2] } : null;
+  };
+  for (const m of Array.isArray(body.messages) ? body.messages : []) {
+    const c = m?.content;
+    if (!Array.isArray(c)) continue;
+    for (const p of c) {
+      const type = String(p?.type || '');
+      const file = p?.file || {};
+      const raw = String(
+        p?.image_url?.url || (typeof p?.image_url === 'string' ? p.image_url : '') ||
+          p?.file_data || file?.file_data || p?.data || p?.url || '',
+      );
+      const name = String(file?.filename || p?.filename || '');
+      const isImg = /image/.test(type) || raw.startsWith('data:image/');
+      if (!raw && !name) continue;
+      if (isImg) {
+        const d = dataUrl(raw);
+        images.push(d ? { mime: d.mime, b64: d.b64 } : { url: raw });
+      } else if (/file|document|input_file/.test(type) || raw.startsWith('data:')) {
+        const d = dataUrl(raw);
+        docs.push(d ? { name, mime: d.mime, b64: d.b64 } : { name, url: raw });
+      }
+    }
+  }
+
+  // http(s) 图片：先下载再上传（带超时、大小上限、内网地址挡板）
+  const PRIVATE = /^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)/i;
+  const allowPrivateImg = process.env.HAUT_ALLOW_PRIVATE_IMG === '1';
+  for (const img of images) {
+    if (img.b64 || !/^https?:\/\//i.test(img.url || '')) continue;
+    try {
+      const host = new URL(img.url).hostname;
+      if (PRIVATE.test(host) && !allowPrivateImg) {
+        log('warn', `图片链接指向内网（${host}），不下载：${img.url.slice(0, 80)}`);
+        continue;
+      }
+      const r = await fetch(img.url, { signal: AbortSignal.timeout(8000) });
+      const ct = String(r.headers.get('content-type') || '');
+      if (!r.ok || !/^image\//.test(ct)) {
+        log('warn', `图片链接取不到图（${r.status} ${ct}）：${img.url.slice(0, 80)}`);
+        continue;
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length > 3 * 1024 * 1024) {
+        log('warn', `图片链接 ${Math.round(buf.length / 1024)}KB 超过 3MB，跳过`);
+        continue;
+      }
+      img.mime = ct.split(';')[0];
+      img.b64 = buf.toString('base64');
+    } catch (e) {
+      log('warn', '图片链接下载失败：' + e.message);
+    }
+  }
+
   stats.requests++;
   const rawLen = query.length;
   if (process.env.HAUT_FILE_CTX === '1' && !useTools && rawLen >= MAX_QUERY) {
@@ -332,6 +381,36 @@ async function handleChat(req, res) {
       if (!query.trim()) query = '请看这几张图片。';
     }
   }
+  if (docs.length) {
+    let okDocs = 0;
+    for (const d of docs.slice(0, 3)) {
+      if (!d.b64) {
+        log('warn', `附件 ${d.name || '(无名)'} 不是 data: URL，这条通道传不过去，已跳过`);
+        continue;
+      }
+      const buf = Buffer.from(d.b64, 'base64');
+      if (buf.length > 8 * 1024 * 1024) {
+        log('warn', `附件 ${d.name || ''} ${Math.round(buf.length / 1024)}KB 超过 8MB，跳过`);
+        continue;
+      }
+      const name = d.name || `file.${(/pdf/.test(d.mime) ? 'pdf' : 'txt')}`;
+      try {
+        const up = await uploadFile(buf, name, d.mime || 'application/octet-stream');
+        if (up.json?.id) {
+          fileCtxs.push({ type: 'document', transfer_method: 'local_file', upload_file_id: up.json.id });
+          okDocs += 1;
+        } else {
+          log('warn', '附件上传没拿到 id：' + up.raw);
+        }
+      } catch (e) {
+        log('warn', '附件上传异常：' + e.message);
+      }
+    }
+    if (okDocs) {
+      stats.docs = (stats.docs || 0) + okDocs;
+      log('info', `随请求上传了 ${okDocs} 个附件（files 输入）`);
+    }
+  }
   if (fileCtx) fileCtxs.push(fileCtx);
 
   if (!fileCtx && query.length > MAX_QUERY) {
@@ -340,6 +419,17 @@ async function handleChat(req, res) {
     stats.compressed++; stats.beforeSum += c.stats.before; stats.afterSum += c.stats.after;
     query = c.text;
   }
+  // JSON 模式：学校那边没有 response_format，只能靠一句硬约束
+  const rfType = body.response_format && body.response_format.type;
+  if (rfType === 'json_object' || rfType === 'json_schema') {
+    const schema = body.response_format && body.response_format.json_schema && body.response_format.json_schema.schema;
+    query +=
+      '\n\n[输出格式要求] 只输出合法 JSON' +
+      (schema ? '，结构遵循：' + JSON.stringify(schema).slice(0, 1500) : '') +
+      '；不要代码块、不要解释。';
+    stats.jsonMode = (stats.jsonMode || 0) + 1;
+  }
+
   if (!query.trim()) return json(res, 400, { error: { message: 'messages 里没有用户内容' } });
 
   const model = body.model || MODEL_ID;
@@ -543,53 +633,71 @@ async function handleChat(req, res) {
     };
   };
 
+  const nReq = Math.max(1, Math.min(4, Number(body.n) || 1));
+  if (body.logprobs) {
+    return json(res, 400, {
+      error: { message: 'logprobs 这条通道给不了：学校上游不返回 token 概率', type: 'invalid_request_error', param: 'logprobs' },
+    });
+  }
+  if (nReq > 1 && wantStream) {
+    return json(res, 400, {
+      error: { message: 'n>1 只能配合 stream:false（OpenAI 也是这个规矩）', type: 'invalid_request_error', param: 'n' },
+    });
+  }
+
   if (!wantStream) {
-    for await (const ev of sseEvents(up)) {
-      if (process.env.HAUT_DEBUG === '1') log('step', 'ev ' + JSON.stringify(ev).slice(0, 300));
-      if (ev.event === 'message' && typeof ev.answer === 'string') answer += ev.answer;
-      if (ev.conversation_id) convId = ev.conversation_id;
-      if (ev.message_id) msgId = ev.message_id;
-      if (ev.metadata && ev.metadata.usage) usage = ev.metadata.usage;
-    }
-    if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
-    log('info', `chat ← ${answer.length} 字 / ${Date.now() - t0}ms`);
-    const calls = useTools ? parseToolCall(answer) : null;
-    if (calls) {
-      log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
-      return json(res, 200, {
-        id,
-        object: 'chat.completion',
-        created: Math.floor(Date.now() / 1000),
-        model,
-        choices: [
-          {
-            index: 0,
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: toOpenAIToolCalls(calls).map(({ index, ...rest }) => rest),
-            },
-            finish_reason: 'tool_calls',
-          },
-        ],
-        usage: usageOut(''),
+    const choices = [];
+    for (let sample = 0; sample < nReq; sample++) {
+      if (sample > 0) {
+        try {
+          up = await attemptOnce(query);
+        } catch (e) {
+          log('error', `第 ${sample + 1} 次采样连不上：${e.message}`);
+          break;
+        }
+        if (!up.ok) {
+          log('error', `第 ${sample + 1} 次采样被上游拒：${up.status}`);
+          break;
+        }
+      }
+      let text = '';
+      let one = null;
+      for await (const ev of sseEvents(up)) {
+        if (process.env.HAUT_DEBUG === '1') log('step', 'ev ' + JSON.stringify(ev).slice(0, 300));
+        if (ev.event === 'message' && typeof ev.answer === 'string') text += ev.answer;
+        if (ev.conversation_id) convId = ev.conversation_id;
+        if (ev.message_id) msgId = ev.message_id;
+        if (ev.metadata && ev.metadata.usage) one = ev.metadata.usage;
+      }
+      if (sample === 0) answer = text;
+      if (one) usage = one;
+      if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
+      log('info', `chat ← ${text.length} 字 / ${Date.now() - t0}ms${nReq > 1 ? `（第 ${sample + 1}/${nReq} 次采样）` : ''}`);
+      const calls = useTools ? parseToolCall(text) : null;
+      if (calls) {
+        log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
+        choices.push({
+          index: sample,
+          message: { role: 'assistant', content: null, tool_calls: toOpenAIToolCalls(calls).map(({ index, ...rest }) => rest) },
+          finish_reason: 'tool_calls',
+        });
+        continue;
+      }
+      const tr = cutToTokens(text, maxOut);
+      choices.push({
+        index: sample,
+        message: { role: 'assistant', content: tr.text },
+        finish_reason: tr.truncated ? 'length' : 'stop',
       });
+      if (sample === 0 && mayCache && text) CACHE.put(cKey, { answer: text, toolCalls: null });
     }
-    const tr = cutToTokens(answer, maxOut);
-    if (mayCache && answer) CACHE.put(cKey, { answer, toolCalls: null });
     return json(res, 200, {
       id,
       object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
       model,
-      choices: [
-        {
-          index: 0,
-          message: { role: 'assistant', content: tr.text },
-          finish_reason: tr.truncated ? 'length' : 'stop',
-        },
-      ],
-      usage: usageOut(tr.text),
+      choices,
+      usage: usageOut(cutToTokens(answer || '', maxOut).text),
     });
   }
 
@@ -799,6 +907,8 @@ const server = http.createServer(async (req, res) => {
           completionTokens: stats.completionTokens,
           estimatedBatches: stats.estimated,
           images: stats.images || 0,
+          docs: stats.docs || 0,
+          jsonMode: stats.jsonMode || 0,
           cost: 0,
           cacheHits: stats.cacheHits || 0,
           cache: CACHE.stats(),

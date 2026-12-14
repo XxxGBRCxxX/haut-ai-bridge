@@ -41,8 +41,10 @@ export function renderMessage(m) {
   const role = str(m?.role);
   const text = contentText(m?.content);
   const images = contentImages(m?.content);
+  const files = contentFileNames(m?.content);
   const pic = images && process.env.HAUT_IMG_MARK !== '0' ? `[图片：${images} 张，已作为附件发送，请直接看图回答，不要说看不到图片]` : '';
-  const body = [text, pic].filter(Boolean).join('\n');
+  const docMark = files.length ? `[附件：${files.join('、')}]` : '';
+  const body = [text, pic, docMark].filter(Boolean).join('\n');
   if (role === 'tool') {
     const name = str(m?.name || m?.tool_call_id || 'tool');
     return `[工具结果 ${name}]\n${body}`;
@@ -73,6 +75,14 @@ export function contentText(c) {
   return c
     .map((p) => (typeof p === 'string' ? p : p?.type === 'text' ? p.text || '' : ''))
     .join('');
+}
+
+/** content 里带了哪些附件名（file / input_file / document）。 */
+export function contentFileNames(c) {
+  if (!Array.isArray(c)) return [];
+  return c
+    .filter((p) => p && typeof p === 'object' && /file|document/.test(str(p.type)))
+    .map((p) => str(p.file?.filename || p.filename || '附件'));
 }
 
 /** content 里带了几张图（image_url / image / input_image 都算）。 */
