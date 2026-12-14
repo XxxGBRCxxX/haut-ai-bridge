@@ -86,6 +86,8 @@ const COMPAT = {
   legacy_completions: true,
   responses: 'minimal(text+tool_calls, stream-events)',
   ignored_params: ['top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
+  ignored_header: 'x-haut-ignored-params（本次请求里被忽略的参数，逗号分隔）',
+  unsupported_endpoints: ['/v1/embeddings', '/v1/audio/*', '/v1/images/*'],
 };
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0, chat: 0, stream: 0, toolRounds: 0, cacheHits: 0, cacheMisses: 0, upstreamErrors: 0, rateLimited: 0, msSum: 0, msCount: 0, since: Date.now() };
 const MAX_LOG = 500;
@@ -256,6 +258,18 @@ const chunkOf = (id, model, delta, finish = null) => ({
   choices: [{ index: 0, delta, finish_reason: finish }],
 });
 
+// 「接受了但上游做不到」的参数：不装成生效，直接在响应头里点名
+function ignoredParamsOf(body) {
+  const out = [];
+  const b = body || {};
+  if (b.top_p != null && Number(b.top_p) !== 1) out.push('top_p');
+  if (b.presence_penalty != null && Number(b.presence_penalty) !== 0) out.push('presence_penalty');
+  if (b.frequency_penalty != null && Number(b.frequency_penalty) !== 0) out.push('frequency_penalty');
+  if (b.seed != null) out.push('seed');
+  if (b.logit_bias != null) out.push('logit_bias');
+  return out;
+}
+
 async function handleChat(req, res) {
   if (!cred) return needCred(res);
   let raw = '';
@@ -265,6 +279,11 @@ async function handleChat(req, res) {
     body = JSON.parse(raw || '{}');
   } catch {
     return json(res, 400, { error: { message: 'invalid json' } });
+  }
+  const ignored = ignoredParamsOf(body);
+  if (ignored.length) {
+    res.setHeader('x-haut-ignored-params', ignored.join(','));
+    log('info', '参数被忽略（上游做不到）：' + ignored.join(','));
   }
   const user = typeof body.user === 'string' && body.user ? body.user : 'default';
   // 会话亲和：DSH 的 prompt_cache_key / session_id / x-session-affinity 都是同一个意思，
@@ -1403,6 +1422,18 @@ function responsesInputToMessages(inp, instructions) {
       return await handleChat(req, res);
     }
 
+    // 这几类学校那边根本没有对应能力：明确 501 + 原因，不冒充 404
+    const NO_CAP = {
+      '/v1/embeddings': '学校上游没有 embedding 模型：桥不自己算向量，也不拿 chat 模型硬凑',
+      '/v1/audio/speech': '学校上游没有 TTS 接口：要对声音得走别的服务',
+      '/v1/audio/transcriptions': '学校上游没有 ASR 接口：这是文字对话的桥',
+      '/v1/audio/translations': '学校上游没有 ASR 接口：这是文字对话的桥',
+      '/v1/images/generations': '学校上游没有文生图：桥只把图往上游送（Vision），不生成图',
+      '/v1/images/edits': '学校上游没有图生图：桥只把图往上游送（Vision），不生成图',
+    };
+    if (NO_CAP[p]) {
+      return json(res, 501, { error: { message: NO_CAP[p], type: 'unsupported_endpoint', param: null } });
+    }
     if (p === '/health') return json(res, 200, { ok: true, loggedIn: !!cred, base: CFG.base });
     if (p === '/favicon.ico') return json(res, 404, {});
 

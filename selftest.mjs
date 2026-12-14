@@ -897,6 +897,37 @@ const rpost = async (payload) => {
   const last = bodies.at(-1).body;
   ok(Array.isArray(last.files) && last.files.length === 1, '图片上传后进了上游的 files', JSON.stringify(last.files));
 }
+
+// 33) 被忽略的参数要在响应头里点名（不装成生效）
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', messages: [{ role: 'user', content: 'hi' }], top_p: 0.5, presence_penalty: 0.3, seed: 7 }),
+  });
+  await r.text();
+  const h = r.headers.get('x-haut-ignored-params') || '';
+  ok(h === 'top_p,presence_penalty,seed', '响应头点名被忽略的参数', h);
+  const r2 = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', messages: [{ role: 'user', content: 'hi' }], top_p: 1, presence_penalty: 0 }),
+  });
+  const b2 = await r2.text();
+  ok(!r2.headers.get('x-haut-ignored-params'), '默认值不算忽略', JSON.stringify(b2).slice(0, 20));
+}
+// 34) 没有的能力一律 501 + 原因
+for (const p of ['/v1/embeddings', '/v1/audio/speech', '/v1/images/generations']) {
+  const r = await fetch(B + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  const j = await r.json().catch(() => ({}));
+  ok(r.status === 501 && j.error && j.error.type === 'unsupported_endpoint', p + ' 回 501 并说明', String(r.status));
+}
+// 35) /v1/models 的 compat 里带着这两个新说明
+{
+  const r = await fetch(B + '/v1/models');
+  const j = await r.json();
+  const c = j.data[0].compat;
+  ok(typeof c.ignored_header === 'string' && Array.isArray(c.unsupported_endpoints), 'compat 里有 ignored_header 与 unsupported_endpoints');
+}
+
 proc.kill();
 mock.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');

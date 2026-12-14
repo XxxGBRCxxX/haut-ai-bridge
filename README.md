@@ -303,6 +303,16 @@ node selftest.mjs
 ## 许可
 
 MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。
+## 1.17.0（2026-12-14）
+
+**把「接受了但做不到」的东西摆到明面上**，不再让客户端以为参数生效了：
+
+- 每个 `/v1/chat/completions` 响应带 `x-haut-ignored-params` 头：本次请求里**非默认值**却上游做不到的参数（`top_p`、`presence_penalty`、`frequency_penalty`、`seed`、`logit_bias`），逗号分隔；默认值（`top_p:1`、`penalty:0`）不算，头也不发。
+- 六条没有能力的路由从「404 装不存在」改成 **501 + 原因**：`/v1/embeddings`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/images/generations`、`/v1/images/edits`，`error.type` 统一 `unsupported_endpoint`。
+- `/v1/models` 的 `compat` 里补 `ignored_header` 与 `unsupported_endpoints` 两条。
+
+自检 145 → **151 项**（头的取值与「默认值不发头」、三条 501、compat 新字段）。真跑三条 501 全部命中，理由分别写清是「没有 embedding 模型」「没有 TTS」「没有文生图」。
+
 ## 1.16.0（2026-12-14）
 
 **`/v1/responses` 的 `input` 不再只会读字符串和纯文本** —— 现在按 chat 的 messages 语义完整翻译，多轮工具来回也能接：
