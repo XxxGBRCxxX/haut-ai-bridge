@@ -311,7 +311,7 @@ MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；�
 - **编号改成动态**：`output_index` 由 `nextIndex++` 依次发放（有推理时推理占 0、正文占 1），`completed.output` 按 index 排序 ⇒ 推理在前、正文在后、工具调用接在后面，不会互相踩。
 - 上游没吐 `agent_thought` 时**一个推理事件都不发**（不拿空串凑一个 `reasoning` item）。
 
-自检 135 → **141 项**（mock 上加 `THINKME` 分支：两片推理 + 正文 + `message_end.usage`；钉住 delta 拼接、done.text 一致、`output[0].type === 'reasoning'`、usage 取值）。
+自检 135 → **140 项**（mock 上加 `THINKME` 分支：两片推理 + 正文 + `message_end.usage`；钉住 delta 拼接、done.text 一致、`output[0].type === 'reasoning'`、usage 取值）。
 
 **没验到的**：真上游这条推理链路没验到 —— 桥重启后内存里的票丢了，`.creds.json` 也不在工作目录，`/api/status` 回 `loggedIn:false`；要验得先在 http://127.0.0.1:8790 用统一认证登一次。
 
