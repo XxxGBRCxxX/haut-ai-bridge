@@ -313,6 +313,19 @@ const B = `http://127.0.0.1:${APP}`;
   ok(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens === 0, 'cached_tokens=0', JSON.stringify(u.prompt_tokens_details));
 }
 
+
+// 3l) 任意工具名都能进垫子（构建 app / 打开软件 / 浏览器 这些不在白名单里也照样透传）
+{
+  const { renderTranscript } = await import('./src/tools.mjs');
+  const tools = [
+    { type: 'function', function: { name: 'build_apk', description: '构建 APK', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'open_app', description: '打开软件', parameters: { type: 'object', properties: { name: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'browser', description: '浏览网页', parameters: { type: 'object', properties: { url: { type: 'string' } } } } },
+  ];
+  const t = renderTranscript([{ role: 'user', content: '构建一下' }], tools, {});
+  ok(t.includes('build_apk') && t.includes('open_app') && t.includes('browser'), '任意工具名透传', 'ok');
+}
+
 // 4) 非流式 + 会话复用
 {
   const j = await (

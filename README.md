@@ -132,6 +132,31 @@ DSH 这类客户端会先看「这个供应商有没有 Key」，**没有就根�
   单价配 0 就是 0。
 - 控制台「用量（估）」按**上游真实值优先**累计，与 `estimatedBatches`（估算过多少批）分开显示。
 
+
+## 附件与文件接口（v1.3.0，实测过的边界）
+
+学校前台的上传接口是 `POST /api/files/upload`（`Authorization: Bearer <Web 票>`），**201 返回 file id**；
+带附件的提问要走 `files: [{type:'document'|'image', transfer_method:'local_file', upload_file_id}]`。
+实测（2026-12-14，`GET /api/file-context-test`）：
+
+| 步骤 | 结果 |
+| --- | --- |
+| 压缩 19.4 万字 | 30410 字（15.7%） |
+| 上传 tmp.txt | **201**，id `99a172eb…`，87398 字节 |
+| 带附件提问 | **200**，模型确实按附件内容回答 |
+| 回退内联 | 200 |
+| 删除临时文件 | **404** —— 这套后端没有删除文件的路由（`DELETE /api/files/{id}`、`/api/files/{id}/delete`、`/api/files/delete` 全是 404 页面） |
+
+所以 `HAUT_FILE_CTX=1`（默认**关**）时才会把超长上下文写成 `tmp.txt` 传上去，日志会明说
+「学校没有删除文件的接口，文件会留在学校里」。开着它，聊天走附件、不占 32k 的内联上限；
+关着就走内联压缩（默认，不往学校留垃圾）。
+
+`POST /v1/files` 给客户端上传用：JSON `{name, mime, contentBase64}` → 透明转给学校，返回学校原始 JSON。
+**下载没有实现**：学校这套没有 `GET /api/files/{id}` 的下载路由（同样 404），别在这里编一个。
+
+工具透传：垫子不认工具白名单，客户端发什么函数名就渲染什么（`build_apk`、`open_app`、`browser` 都行），
+自检里有一条钉着。
+
 ## 已知边界（先说清楚，免得白等）
 
 - **不支持图片/文件输入**，工大 AI 那边没有这些能力。

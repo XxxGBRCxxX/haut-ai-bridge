@@ -45,6 +45,7 @@ let TOOLS_WARNED = false; // tools 提示只打一次：文本协议垫片在工
 
 // ------------------------------------------------------------------ 日志
 const LOGS = [];
+const MAX_QUERY = Number(process.env.HAUT_MAX_QUERY || 32000);
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0 };
 const MAX_LOG = 500;
 function log(level, msg) {
@@ -129,6 +130,47 @@ function upstreamHeaders() {
   return h;
 }
 
+
+// ---------------------------------------------------------------- 文件上传（/api/files/upload）
+function multipartBody(fields, file) {
+  const b = '----bridge' + Math.random().toString(16).slice(2);
+  const chunks = [];
+  for (const [k, v] of Object.entries(fields || {})) {
+    chunks.push(Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
+  }
+  chunks.push(
+    Buffer.from(
+      `--${b}\r\nContent-Disposition: form-data; name="file"; filename="${file.name}"\r\nContent-Type: ${file.mime}\r\n\r\n`,
+    ),
+  );
+  chunks.push(file.buf);
+  chunks.push(Buffer.from(`\r\n--${b}--\r\n`));
+  return { body: Buffer.concat(chunks), type: `multipart/form-data; boundary=${b}` };
+}
+
+async function uploadFile(buf, name, mime) {
+  const { body, type } = multipartBody({ user: 'haut-ai-bridge' }, { buf, name, mime: mime || 'application/octet-stream' });
+  const r = await fetch(`${CFG.base}/api/files/upload`, {
+    method: 'POST',
+    headers: { 'content-type': type, authorization: 'Bearer ' + (cred?.token || '') },
+    body,
+  });
+  const text = await r.text();
+  let j = null;
+  try { j = JSON.parse(text); } catch {}
+  return { status: r.status, json: j, raw: text.slice(0, 300) };
+}
+
+async function upstreamBlocking(query, files) {
+  const body = { inputs: {}, query, response_mode: 'blocking', conversation_id: '', user: 'bridge-file-test' };
+  if (files) body.files = files;
+  const r = await fetch(CFG.base + CFG.chatPath, { method: 'POST', headers: upstreamHeaders(), body: JSON.stringify(body) });
+  const text = await r.text();
+  let j = null;
+  try { j = JSON.parse(text); } catch {}
+  return { status: r.status, json: j, raw: text.slice(0, 300) };
+}
+
 async function* sseEvents(resp) {
   const reader = resp.body.getReader();
   const dec = new TextDecoder();
@@ -175,12 +217,29 @@ async function handleChat(req, res) {
   const useTools = tools.length > 0;
   // 带工具时不用 Dify 的会话续接：把整轮对话（含工具结果）渲染成一段文本，状态由客户端持有
   const forceTool = useTools ? forceToolOf(body.tool_choice) : null;
-  const MAX_QUERY = Number(process.env.HAUT_MAX_QUERY || 32000);
+  let fileCtx = null;
   let query = useTools
     ? renderTranscript(body.messages, tools, { forceTool, maxChars: MAX_QUERY })
     : toQuery(body.messages, !!st.conversationId);
   stats.requests++;
-  if (query.length > MAX_QUERY) {
+  const rawLen = query.length;
+  if (process.env.HAUT_FILE_CTX === '1' && !useTools && rawLen >= MAX_QUERY) {
+    try {
+      const up = await uploadFile(Buffer.from(query, 'utf8'), 'tmp.txt', 'text/plain');
+      if (up.json?.id) {
+        fileCtx = { type: 'document', transfer_method: 'local_file', upload_file_id: up.json.id };
+        const last = [...body.messages].reverse().find((m) => m?.role === 'user');
+        query = '附件 tmp.txt 是完整对话上下文。请基于它回答：' + String(last?.content || "").slice(-1500);
+        log('info', `上下文改走附件：tmp.txt id=${up.json.id}（${up.json.size || 0} 字节）；学校没有删除文件的接口，文件会留在学校里`);
+        stats.fileCtx = (stats.fileCtx || 0) + 1;
+      } else {
+        log('warn', '附件上传失败，仍走内联压缩：' + up.raw);
+      }
+    } catch (e) {
+      log('warn', '附件上传异常，仍走内联压缩：' + e.message);
+    }
+  }
+  if (!fileCtx && query.length > MAX_QUERY) {
     const c = compressTranscript(body.messages, tools, { maxChars: MAX_QUERY, forceTool });
     log('info', `上下文压缩 ${c.stats.before} → ${c.stats.after} 字（提纲 ${c.stats.outlined} 条 / 全文 ${c.stats.kept} 条）`);
     stats.compressed++; stats.beforeSum += c.stats.before; stats.afterSum += c.stats.after;
@@ -205,7 +264,7 @@ async function handleChat(req, res) {
         teaching_task_ids: '',
         parent_message_id: st.parentMessageId || null,
         inputs: { online: online ? '是' : '否' },
-        files: [],
+        files: fileCtx ? [fileCtx] : [],
       }),
     });
   let up;
@@ -497,6 +556,48 @@ const server = http.createServer(async (req, res) => {
           cost: 0,
         },
       });
+    }
+
+
+    if (p === '/api/file-context-test') {
+      // 一次完整的实测：压缩 → 写成 tmp.txt → 上传 → 带附件提问 → 回退内联 → 尝试删除
+      const report = { at: Date.now(), steps: [] };
+      const msgs = [{ role: 'system', content: '你是助手' }];
+      for (let i = 0; i < 900; i++) {
+        msgs.push({ role: 'user', content: '第' + i + '轮问题：' + '上下文'.repeat(40) });
+        msgs.push({ role: 'assistant', content: '第' + i + '轮回答：' + '内容'.repeat(40) });
+      }
+      msgs.push({ role: 'user', content: '请只回答：收到了' });
+      const c = compressTranscript(msgs, [], { maxChars: MAX_QUERY });
+      report.steps.push({ step: '压缩', before: c.stats.before, after: c.stats.after, ratio: Number(c.stats.ratio.toFixed(3)) });
+      const name = 'tmp.txt';
+      const up = await uploadFile(Buffer.from(c.text, 'utf8'), name, 'text/plain');
+      report.steps.push({ step: '上传', name, status: up.status, id: up.json?.id || null, size: up.json?.size || null });
+      const files = up.json?.id ? [{ type: 'document', transfer_method: 'local_file', upload_file_id: up.json.id }] : null;
+      const withFile = files ? await upstreamBlocking('附件里是之前的对话，请只回答：收到了', files) : { status: 0, raw: '没有拿到文件 id' };
+      report.steps.push({ step: '带附件提问', status: withFile.status, answer: (withFile.json?.answer || '').slice(0, 60), error: withFile.json?.message || null });
+      const inline = await upstreamBlocking(c.text + '\n\n[现在的问题] 请只回答：收到了');
+      report.steps.push({ step: '回退内联', status: inline.status, answer: (inline.json?.answer || '').slice(0, 60) });
+      let del = { status: 0 };
+      if (up.json?.id) {
+        for (const m of ['DELETE']) {
+          const r = await fetch(`${CFG.base}/api/files/${up.json.id}`, { method: m, headers: upstreamHeaders() });
+          del = { method: m, status: r.status };
+        }
+      }
+      report.steps.push({ step: '删除临时文件', ...del, note: del.status === 404 ? '学校这套接口没有删除文件的路由（返回 404 页面）' : '' });
+      report.conclusion = withFile.status === 201 || withFile.status === 200 ? '附件可用' : '上游不接受附件，长上下文只能内联';
+      return json(res, 200, report);
+    }
+
+    if (p === '/v1/files' && req.method === 'POST') {
+      const raw = await readBody(req, 60 * 1024 * 1024);
+      let j = {};
+      try { j = JSON.parse(raw); } catch {}
+      if (!j.contentBase64) return json(res, 400, { error: { message: '需要 contentBase64 / name / mime' } });
+      if (!cred?.token) return json(res, 401, { error: { message: '还没登录' } });
+      const up = await uploadFile(Buffer.from(j.contentBase64, 'base64'), j.name || 'file.bin', j.mime || 'application/octet-stream');
+      return json(res, up.status, up.json || { error: { message: up.raw } });
     }
 
     if (p === '/api/logs') {
