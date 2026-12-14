@@ -532,7 +532,7 @@ const B = `http://127.0.0.1:${APP}`;
 {
   const j = await (await fetch(B + '/v1/models')).json();
   const c = j.data?.[0]?.compat || {};
-  ok(c.tools === 'text-shim' && c.vision === false, 'compat 摆在模型上', JSON.stringify(c));
+  ok(c.tools === 'text-shim' && c.vision === 'files-upload', 'compat 摆在模型上', JSON.stringify(c));
 }
 
 // 16) 图片：上传后走 files 输入，query 里不留 base64；有图不缓存
