@@ -390,6 +390,60 @@ export function parseToolCall(text) {
   return calls.length ? calls : null;
 }
 
+
+/**
+ * 流式正文里的「代码围栏缓冲」：正文流到一半，模型可能接着吐 ```json 的工具块。
+ * 已经吐出去的字符收不回来，所以围栏本身必须先扣住 —— 收尾时再决定：
+ * 围栏里能解成工具调用的丢掉（它会走 tool_calls），解不出来的原样补进正文。
+ */
+export function makeFenceBuffer() {
+  let hold = false;
+  let pending = '';
+  const segs = []; // 按出现顺序记，收尾时才知道哪段该留、哪段该丢
+  return {
+    push(piece) {
+      let out = '';
+      pending += String(piece || '');
+      for (;;) {
+        const i = pending.indexOf('```');
+        if (i === -1) {
+          if (pending) {
+            if (hold) segs.push({ kind: 'text', s: pending });
+            else out += pending;
+            pending = '';
+          }
+          break;
+        }
+        const headText = pending.slice(0, i);
+        if (headText) {
+          if (hold) segs.push({ kind: 'text', s: headText });
+          else out += headText;
+        }
+        const rest = pending.slice(i);
+        const close = rest.indexOf('```', 3);
+        if (close === -1) {
+          pending = rest;
+          hold = true;
+          break;
+        }
+        segs.push({ kind: 'fence', s: rest.slice(0, close + 3) });
+        hold = true;
+        pending = rest.slice(close + 3);
+      }
+      return out;
+    },
+    flush() {
+      const tail = pending;
+      pending = '';
+      if (tail) segs.push({ kind: 'text', s: tail });
+      const kept = segs.filter((x) => x.kind === 'text' || !parseToolCall(x.s)).map((x) => x.s).join('');
+      const dropped = segs.filter((x) => x.kind === 'fence' && !!parseToolCall(x.s)).length;
+      segs.length = 0;
+      return { kept, dropped };
+    },
+  };
+}
+
 /** 内部结构 → OpenAI 的 tool_calls 数组（arguments 必须是字符串） */
 export function toOpenAIToolCalls(calls) {
   const list = Array.isArray(calls) ? calls : [];

@@ -14,7 +14,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AI_HOST, login as casLogin } from './src/cas.mjs';
-import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens, contentImages, contentFileNames } from './src/tools.mjs';
+import { renderTranscript, compressTranscript, compactTranscript, parseToolCall, toOpenAIToolCalls, sniff, forceToolOf, estimateTokens, contentImages, contentFileNames, makeFenceBuffer } from './src/tools.mjs';
 import { cacheKey, hashKey, TtlLru, cacheable, prefixStats } from './src/cache.mjs';
 import { planOf, parseRetryAfter, backoffMs, shouldRetry, Gate } from './src/netguard.mjs';
 
@@ -765,6 +765,14 @@ async function handleChat(req, res) {
   });
   const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`);
   let created = false;
+  // 工具模式下，正文里的 ``` 围栏先扣住（见 makeFenceBuffer 的 KDoc）
+  const fence = makeFenceBuffer();
+  const emitText = (piece) => {
+    if (!piece) return;
+    if (!useTools) return head({ content: piece });
+    const safe = fence.push(piece);
+    if (safe) head({ content: safe });
+  };
   const head = (delta) => {
     if (!created) {
       created = true;
@@ -830,15 +838,13 @@ async function handleChat(req, res) {
         } else if (mode === 'tool') {
           // 工具调用块里不往正文里塞
         } else if (mode === 'text') {
-          const piece = feedText(ev.answer);
-          if (piece) head({ content: piece });
+          emitText(feedText(ev.answer));
         } else {
           buf += ev.answer;
           const kind = sniff(buf);
           if (kind === 'text') {
             mode = 'text';
-            const piece = feedText(buf);
-            if (piece) head({ content: piece });
+            emitText(feedText(buf));
             buf = '';
           } else if (kind === 'tool') {
             mode = 'tool';
@@ -901,10 +907,13 @@ async function handleChat(req, res) {
     if (hold) {
       const tailPiece = maySend(hold);
       hold = '';
-      if (tailPiece) head({ content: tailPiece });
+      if (tailPiece) emitText(tailPiece);
     }
-    if (useTools && mode === 'tool') {
-      const calls = parseToolCall(answer);
+    // 收尾：围栏缓冲里解不成工具调用的，补回正文
+    const fenceOut = useTools ? fence.flush() : { kept: '', dropped: 0 };
+    const callsEnd = useTools ? parseToolCall(answer) : null;
+    if (useTools && callsEnd) {
+      const calls = callsEnd;
       if (calls) {
         log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
         const oa = toOpenAIToolCalls(calls);
@@ -925,8 +934,10 @@ async function handleChat(req, res) {
       // 说是工具调用但解析不出 JSON：把原文老老实实当正文发出去，别装成工具
       log('warn', '看起来像工具调用但解析失败，按正文转发');
       head({ content: answer });
-    } else if (useTools && buf && mode !== 'tool') {
-      head({ content: buf });
+    } else if (useTools && mode !== 'tool') {
+      const rest = (fenceOut.kept || '') + (buf || '');
+      if (rest) head({ content: rest });
+      if (fenceOut.dropped) log('info', `扣下的 ${fenceOut.dropped} 段工具围栏没有进正文`);
     }
     head({});
     send(chunkOf(id, model, {}, cutOff ? 'length' : 'stop'));

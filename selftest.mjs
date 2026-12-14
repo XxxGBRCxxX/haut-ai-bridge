@@ -41,6 +41,20 @@ const mock = http.createServer(async (req, res) => {
     res.end();
     return;
   }
+  if (q.includes('LEAKME')) {
+    // 先吐正文，再吐一个 ```json 围栏——正文里的围栏不能被当成内容送出去
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '好的，我先看一下目录。\n```json\n' });
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '{"tool":"working_directory","arguments":{}}\n```' });
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
+  if (q.includes('KEEPCODE')) {
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '代码如下：\n```js\nconsole.log(1)\n```\n就这样。' });
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
   if (q.includes('THINKME')) {
     send({ event: 'agent_thought', thought: '先想一下' });
     send({ event: 'agent_thought', thought: '，再回答。' });
@@ -945,6 +959,34 @@ for (const p of ['/v1/embeddings', '/v1/audio/speech', '/v1/images/generations']
   const t = await rs.text();
   const chunks = t.split('\n\n').filter((x) => x.startsWith('data: {')).map((x) => JSON.parse(x.slice(6)));
   ok(chunks.length > 0 && chunks.every((c) => /^fp_haut_/.test(c.system_fingerprint || '')), '每个流式块都带同一个指纹', chunks.map((c) => (c.system_fingerprint || 'none') + '/' + Object.keys(c).length).join(','));
+}
+
+
+// 37) 正文流到一半才出的 ```json 工具块：不能漏进 content（截图里的重复就是它）
+{
+  const tools = [{ type: 'function', function: { name: 'working_directory', parameters: { type: 'object', properties: {} } } }];
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, messages: [{ role: 'user', content: 'LEAKME' }], tools }),
+  });
+  const t = await r.text();
+  const chunks = t.split('\n\n').filter((x) => x.startsWith('data: {')).map((x) => JSON.parse(x.slice(6)));
+  const content = chunks.map((c) => c.choices?.[0]?.delta?.content || '').join('');
+  const calls = chunks.flatMap((c) => c.choices?.[0]?.delta?.tool_calls || []);
+  ok(!content.includes('"tool"') && !content.includes('working_directory'), '围栏里的工具 JSON 没进正文', JSON.stringify(content));
+  ok(content.includes('好的，我先看一下目录'), '围栏前面的正文还在', JSON.stringify(content.slice(0, 20)));
+  ok(calls.length >= 1, '工具调用照样发出去了', String(calls.length));
+}
+// 38) 普通代码围栏不能被误扣
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, messages: [{ role: 'user', content: 'KEEPCODE' }], tools: [{ type: 'function', function: { name: 'x', parameters: { type: 'object', properties: {} } } }] }),
+  });
+  const t = await r.text();
+  const chunks = t.split('\n\n').filter((x) => x.startsWith('data: {')).map((x) => JSON.parse(x.slice(6)));
+  const content = chunks.map((c) => c.choices?.[0]?.delta?.content || '').join('');
+  ok(content.includes('console.log(1)') && content.trim().endsWith('就这样。'), '非工具的代码块原样留在正文', JSON.stringify(content));
 }
 
 proc.kill();
