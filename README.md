@@ -303,6 +303,19 @@ node selftest.mjs
 ## 许可
 
 MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。
+## 1.12.0（2026-12-14）
+
+对齐 OpenAI 兼容面的六处缺口（都是「声明了/客户端会用，但之前没真做」的）：
+
+- **`stop` 真的生效**：非流式回答命中任意 stop 序列就砍在第一次出现的位置（`applyStop`，纯函数，多个序列取最靠前的那个）。流式还是实时吐，**不做截断**，`/v1/models` 的 `compat.stop` 写的就是 `non-stream`，不糊弄。
+- **多工具调用**：模型一次回多个 ` ```tool ` 块时，`parseToolCall` 现在逐个解析、全部收下（原来是拿到第一个 JSON 就停）；`parallel_tool_calls:false` 只留第一个。
+- **CORS + OPTIONS**：所有响应带 `access-control-allow-origin: *`，预检直接 204；浏览器里的本地客户端能直连。
+- **`x-request-id`**：客户端给了就原样回，没给就生成，方便对着日志查一次请求。
+- **`/v1/completions`（旧版文本补全）**：`prompt` 包成一条 user 消息、自转发到 `/v1/chat/completions`，回 `object: "text_completion"`。整套逻辑只有一份，不复制第二套工具垫片。
+- **`/v1/models` 同时给 `context_length`**：有的客户端只认这个键（另一个是 `context_window`），两个都给 32000。
+
+自检 110 → **117 项**（stop 截断、OPTIONS+CORS、模型字段、请求号回显、completions、并行工具两向）。
+
 ## 1.11.0（2026-12-14）
 
 - **桥自己的账本**：新 `src/stats.mjs`（纯逻辑）+ `GET /api/stats` + 首页一张「桥自己的账」卡。记的是：请求数 / 流式数 / 工具轮数 / 缓存命中与未命中 / tokens / 平均耗时 / 上游错误 / 被限流。

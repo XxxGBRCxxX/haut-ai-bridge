@@ -35,6 +35,19 @@ const mock = http.createServer(async (req, res) => {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`);
   const q = String(body.query || '');
+  if (q.includes('STOPME')) {
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '前半段DROP_ME后半段' });
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
+  if (q.includes('TWOTOOLS')) {
+    const json = '```tool\n{"tool":"file_list","arguments":{"path":"/a"}}\n```\n```tool\n{"tool":"file_list","arguments":{"path":"/b"}}\n```';
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: json });
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
   if (q.includes('TOOLCALL')) {
     // 演一次「模型要调工具」：分片吐，桥要能憋住并翻成 tool_calls
     const json = '```tool\n{"tool":"file_list","arguments":{"path":"/tmp"}}\n```';
@@ -684,6 +697,42 @@ const B = `http://127.0.0.1:${APP}`;
   const j = await r.json();
   ok(r.status === 200 && typeof j.line === 'string', '/api/stats 有账本一行话', String(r.status));
   ok(Number.isFinite(j.chat) && j.cacheRate >= 0, '/api/stats 字段是数字');
+}
+
+
+// 24) 兼容面补齐：stop / CORS / models 字段 / 请求号 / /v1/completions / 并行工具
+{
+  const tools = [{ type: 'function', function: { name: 'file_list', parameters: { type: 'object', properties: {} } } }];
+  const post = (body, extra = {}) => fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: Object.assign({ 'content-type': 'application/json' }, extra), body: JSON.stringify(body),
+  });
+
+  const rs = await post({ model: 'haut-ai', user: 'stop-test', stream: false, stop: ['DROP_ME'], messages: [{ role: 'user', content: 'STOPME' }] });
+  const js = await rs.json();
+  ok(js.choices[0].message.content === '前半段', 'stop 序列把尾巴砍掉了', js.choices[0].message.content);
+
+  const ro = await fetch(B + '/v1/chat/completions', { method: 'OPTIONS' });
+  ok(ro.status === 204 && ro.headers.get('access-control-allow-origin') === '*', 'OPTIONS 预检 204 + CORS', String(ro.status));
+
+  const rm = await fetch(B + '/v1/models');
+  const jm = await rm.json();
+  ok(jm.data[0].context_length === 32000 && jm.data[0].context_window === 32000, 'models 同时给两个上下文字段');
+
+  const rid = 'my-req-42';
+  const rh = await post({ model: 'haut-ai', user: 'rid-test', messages: [{ role: 'user', content: '你好' }] }, { 'x-request-id': rid });
+  ok(rh.headers.get('x-request-id') === rid, '回原请求号', rh.headers.get('x-request-id'));
+
+  const rc = await fetch(B + '/v1/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'haut-ai', prompt: '只回一个字：好', max_tokens: 8 }) });
+  const jc = await rc.json();
+  ok(rc.status === 200 && jc.object === 'text_completion' && typeof jc.choices[0].text === 'string' && jc.choices[0].text.length > 0, '/v1/completions 回 text_completion', JSON.stringify(jc).slice(0,240));
+
+  const r2 = await post({ model: 'haut-ai', user: 'par-tools', stream: false, tools, parallel_tool_calls: false, messages: [{ role: 'user', content: 'TWOTOOLS' }] });
+  const j2 = await r2.json();
+  ok((j2.choices[0].message.tool_calls || []).length === 1, 'parallel_tool_calls:false 只留一个', String((j2.choices[0].message.tool_calls || []).length));
+
+  const r3 = await post({ model: 'haut-ai', user: 'par-tools2', stream: false, tools, messages: [{ role: 'user', content: 'TWOTOOLS' }] });
+  const j3 = await r3.json();
+  ok((j3.choices[0].message.tool_calls || []).length === 2, '默认允许多个工具调用', String((j3.choices[0].message.tool_calls || []).length));
 }
 
 proc.kill();

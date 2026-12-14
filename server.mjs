@@ -53,6 +53,18 @@ const MAX_QUERY = Number(process.env.HAUT_MAX_QUERY || 32000);
 const CACHE = new TtlLru({ ttlMs: Number(process.env.HAUT_CACHE_TTL_MS || 600000), max: Number(process.env.HAUT_CACHE_MAX || 128) });
 const AFFINITY = new Set();
 /** 这条通道能做到/做不到的事，直接摆在 /v1/models 上，客户端不用猜 */
+/** stop 序列：命中就砍在第一个出现的位置（只有非流式才有完整文本可砍）。 */
+function applyStop(text, stop) {
+  const arr = (Array.isArray(stop) ? stop : stop == null ? [] : [stop]).filter((x) => typeof x === 'string' && x.length > 0);
+  if (!arr.length) return { text: String(text || ''), hit: false };
+  let cut = -1;
+  for (const seq of arr) {
+    const i = String(text || '').indexOf(seq);
+    if (i >= 0 && (cut < 0 || i < cut)) cut = i;
+  }
+  return cut >= 0 ? { text: String(text).slice(0, cut), hit: true } : { text: String(text || ''), hit: false };
+}
+
 const COMPAT = {
   chat_completions: true,
   stream: true,
@@ -69,7 +81,10 @@ const COMPAT = {
   n: '1..4 (stream:false)',
   logprobs: false,
   content_filter: false,
-  ignored_params: ['stop', 'top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
+  stop: 'non-stream',
+  cors: true,
+  legacy_completions: true,
+  ignored_params: ['top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
 };
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0, chat: 0, stream: 0, toolRounds: 0, cacheHits: 0, cacheMisses: 0, upstreamErrors: 0, rateLimited: 0, msSum: 0, msCount: 0, since: Date.now() };
 const MAX_LOG = 500;
@@ -679,7 +694,8 @@ async function handleChat(req, res) {
       if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
       log('info', `chat ← ${text.length} 字 / ${Date.now() - t0}ms${nReq > 1 ? `（第 ${sample + 1}/${nReq} 次采样）` : ''}`);
       stats.msSum += Date.now() - t0; stats.msCount += 1;
-      const calls = useTools ? parseToolCall(text) : null;
+      let calls = useTools ? parseToolCall(text) : null;
+      if (calls && body.parallel_tool_calls === false) calls = calls.slice(0, 1);
       if (calls) {
         log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
         choices.push({
@@ -689,6 +705,8 @@ async function handleChat(req, res) {
         });
         continue;
       }
+      const stopped = applyStop(text, body.stop);
+      text = stopped.text;
       const tr = cutToTokens(text, maxOut);
       choices.push({
         index: sample,
@@ -886,6 +904,15 @@ async function serveStatic(res, p) {
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
   const p = u.pathname;
+  // 浏览器里的客户端（本地网页、扩展）也能直接打：CORS 全放开，凭据只认 Authorization
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-headers', 'authorization, content-type, x-request-id');
+  res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+  res.setHeader('x-request-id', String(req.headers['x-request-id'] || '') || ('req-' + Math.random().toString(36).slice(2, 10)));
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    return res.end();
+  }
 
   try {
     // ---- WebUI API
@@ -1016,7 +1043,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---- OpenAI 兼容
     if (p === '/v1/models') {
-      return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048, compat: COMPAT }] });
+      return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, context_length: 32000, max_output_tokens: 2048, compat: COMPAT }] });
     }
     // 有些客户端会先 GET /v1/models/<id> 探模型；回了它就不用等超时再试
     if (p.startsWith('/v1/models/') && req.method === 'GET') {
@@ -1024,7 +1051,46 @@ const server = http.createServer(async (req, res) => {
       if (want !== MODEL_ID) {
         return json(res, 404, { error: { message: 'model not found: ' + want, type: 'invalid_request_error' } });
       }
-      return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048, compat: COMPAT });
+      return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, context_length: 32000, max_output_tokens: 2048, compat: COMPAT });
+    }
+    if (p === '/v1/completions' && req.method === 'POST') {
+      if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {
+        return json(res, 401, { error: { message: 'bad proxy key', type: 'invalid_request_error' } });
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      let b = {};
+      try {
+        b = JSON.parse(raw || '{}');
+      } catch (e) {
+        return json(res, 400, { error: { message: '请求体不是 JSON：' + e.message, type: 'invalid_request_error' } });
+      }
+      const prompt = Array.isArray(b.prompt) ? b.prompt.join('\n') : String(b.prompt || '');
+      const asChat = Object.assign({}, b, {
+        messages: [{ role: 'user', content: prompt }],
+        stream: false,
+      });
+      delete asChat.prompt;
+      // 直接回打自己：/v1/chat/completions 的整套逻辑（工具垫片、图片、缓存）只该有一份
+      const self = await fetch('http://127.0.0.1:' + PORT + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(asChat),
+      });
+      if (!self.ok) {
+        const t = await self.text().catch(() => '');
+        return json(res, self.status, { error: { message: 'completions 转发失败：' + t.slice(0, 200), type: 'upstream_error' } });
+      }
+      const fake = await self.json().catch(() => null);
+      const text = fake?.choices?.[0]?.message?.content || '';
+      return json(res, 200, {
+        id: 'cmpl-' + Math.random().toString(36).slice(2, 8),
+        object: 'text_completion',
+        created: Math.floor(Date.now() / 1000),
+        model: MODEL_ID,
+        choices: [{ index: 0, text, finish_reason: fake?.choices?.[0]?.finish_reason || 'stop' }],
+        usage: fake?.usage || null,
+      });
     }
     if (p === '/v1/chat/completions' && req.method === 'POST') {
       if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {

@@ -365,6 +365,16 @@ function normalizeArgs(a) {
  * 不是工具调用就回 null（前端照常当正文）。
  */
 export function parseToolCall(text) {
+  // 多个 ```tool 块（模型一次要调好几个工具）：逐个解，全都收下
+  const blocks = [...String(text || '').matchAll(/```(?:tool|json)?\s*\n([\s\S]*?)```/gi)].map((m) => m[1]);
+  if (blocks.length > 1) {
+    const many = [];
+    for (const b of blocks) {
+      const one = parseToolCall(b);
+      if (one) many.push(...one);
+    }
+    if (many.length) return many;
+  }
   const obj = pickJson(text);
   if (!obj || typeof obj !== 'object') return null;
   const calls = [];
