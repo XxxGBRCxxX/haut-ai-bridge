@@ -678,6 +678,7 @@ async function handleChat(req, res) {
       if (one) usage = one;
       if (!useTools) CONVS.set(user, { conversationId: convId, parentMessageId: msgId });
       log('info', `chat ← ${text.length} 字 / ${Date.now() - t0}ms${nReq > 1 ? `（第 ${sample + 1}/${nReq} 次采样）` : ''}`);
+      stats.msSum += Date.now() - t0; stats.msCount += 1;
       const calls = useTools ? parseToolCall(text) : null;
       if (calls) {
         log('info', '模型要调工具：' + calls.map((c) => c.name).join('、'));
