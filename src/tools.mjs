@@ -48,6 +48,7 @@ export function renderMessage(m) {
     return `[工具结果 ${name}]\n${body}`;
   }
   if (role === 'assistant') {
+    const think = clip(str(m?.reasoning_content || m?.reasoning), 500);
     const calls = Array.isArray(m?.tool_calls) ? m.tool_calls : [];
     if (calls.length) {
       const rendered = calls
@@ -57,9 +58,9 @@ export function renderMessage(m) {
           return `${name}(${args})`;
         })
         .join('、');
-      return `[之前的工具调用]\n${rendered}${body ? '\n' + body : ''}`;
+      return `[之前的工具调用]\n${rendered}${body ? '\n' + body : ''}${think ? '\n[之前的思考]\n' + think : ''}`;
     }
-    return `[之前的回答]\n${body}`;
+    return `[之前的回答]\n${body}${think ? '\n[之前的思考]\n' + think : ''}`;
   }
   if (role === 'system' || role === 'developer') return `[系统要求]\n${body}`;
   return `[用户]\n${body}`;

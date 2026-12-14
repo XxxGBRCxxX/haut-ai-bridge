@@ -7,6 +7,14 @@
 - 日志里票会被自动打码（`redact()`），控制台 1.5 秒轮询刷新
 - 支不支持工具调用？**不支持**：工大 AI 那边只是普通对话接口，这里只翻译流式/非流式文本
 
+## 1.6.1（2026-12-14）
+
+- 会话亲和接上：`prompt_cache_key`/`session_id`/`x-session-affinity`/`x-opencode-session` → 缓存分区；同一问题换会话不再互相吃缓存。
+- `reasoning_content` 回放进历史（`[之前的思考]`，截 500 字）。
+- **有历史的请求不再走「只发最后一条」**：客户端一旦带上 assistant/tool/思考，就整轮渲染（续接模式只留给纯单句）。
+- `/v1/models` 带 `compat` 声明（tools=text-shim、vision=false、截断在客户端、finish_reason 三种）。
+- 自检 **86 项**（+14）。
+
 ## 1.6.0（2026-12-14）
 
 - **DSH 对齐**（清单见 `docs/DSH-对齐清单.md`）：

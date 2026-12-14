@@ -107,18 +107,18 @@
 ### 8. 会话亲和字段全丢（`prompt_cache_key` / `session_id` / `x-session-affinity`）
 
 DSH 的 `sessionAffinityFormat: 'openai'` 会发 `prompt_cache_key` + `session_id` + `x-client-request-id` + `x-session-affinity`（asar 里搜得到）。
-桥一个都没读，缓存键是「整段 query 的哈希」。多会话并发时命中率会低，但**不会出错**。
+**v1.6.1 已接**：四个字段任取一个当亲和键（再退回 `user`），缓存键变成 `hash(query)|conversationId|affinity`；同一问题不同会话不再互相顶掉（自检 `同一会话第二次走缓存、换会话重新问上游`）。
 
 ### 9. `reasoning_content` 只在流里有，历史里不回放
 
 `server.mjs:535` 会把上游的思考段发成 `delta.reasoning_content`；
 但回放 assistant 历史时 `renderMessage` 只看 `content` 与 `tool_calls`。
-DSH 的 `requiresReasoningContentOnAssistantMessages` 打开时要求历史里带空 `reasoning_content` —— 我们现在不带，多数实现能忍。
+**v1.6.1 已补**：`renderMessage` 认 `reasoning_content` / `reasoning`，回放成 `[之前的思考]`（截 500 字），自检钉着。
 
 ### 10. `stop` / `top_p` / `n` / `presence_penalty` / `frequency_penalty` 全部忽略
 
 实测上游 body 里没有这些键。DSN 这条通道不支持，忽略是**正确**的；只是 DSH 不会知道，属于「静默降级」。
-建议在 `/health` 或 `/v1/models` 里给个 `compat` 段说明「这些参数不生效」，前端好写提示。
+**v1.6.1 已加**：`/v1/models` 的模型对象带 `compat`（`tools:"text-shim"`、`vision:false`、`max_tokens:"client-side-truncate"`、`finish_reason` 三种取值、`session_affinity:"cache-key"` 等），前端不用猜。
 
 ### 11. 工具协议的边界
 

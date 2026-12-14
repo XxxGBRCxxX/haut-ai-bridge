@@ -51,6 +51,21 @@ let TOOLS_WARNED = false; // tools 提示只打一次：文本协议垫片在工
 const LOGS = [];
 const MAX_QUERY = Number(process.env.HAUT_MAX_QUERY || 32000);
 const CACHE = new TtlLru({ ttlMs: Number(process.env.HAUT_CACHE_TTL_MS || 600000), max: Number(process.env.HAUT_CACHE_MAX || 128) });
+const AFFINITY = new Set();
+/** 这条通道能做到/做不到的事，直接摆在 /v1/models 上，客户端不用猜 */
+const COMPAT = {
+  chat_completions: true,
+  stream: true,
+  stream_options_usage: true,
+  tools: 'text-shim',
+  tool_choice: 'auto|required|function',
+  parallel_tool_calls: true,
+  vision: false,
+  max_tokens: 'client-side-truncate',
+  finish_reason: ['stop', 'length', 'tool_calls'],
+  reasoning_content: 'stream-only',
+  session_affinity: 'cache-key',
+};
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0 };
 const MAX_LOG = 500;
 function log(level, msg) {
@@ -105,11 +120,16 @@ const contentOf = (m) => {
 
 function toQuery(messages, hasConv) {
   const list = Array.isArray(messages) ? messages : [];
-  if (hasConv) {
+  // 只有「单纯一句话」才复用学校那边的会话续接：客户端一旦把历史（assistant/tool/思考）发过来，
+  // 说明它自己持有状态，这时必须整轮渲染 —— 否则工具结果与思考会被续接模式吃掉。
+  const rich = list.some(
+    (m) => m?.role === 'assistant' || m?.role === 'tool' || m?.role === 'developer' || m?.reasoning_content,
+  );
+  const users = list.filter((m) => m?.role === 'user').length;
+  if (hasConv && !rich && users <= 1) {
     const last = [...list].reverse().find((m) => m?.role === 'user');
     return last ? contentOf(last) : '';
   }
-  // 没有工具也要按同一套规则渲染：工具结果、developer、图片标记都不能丢
   return renderTranscript(list, [], {});
 }
 
@@ -225,6 +245,19 @@ async function handleChat(req, res) {
     return json(res, 400, { error: { message: 'invalid json' } });
   }
   const user = typeof body.user === 'string' && body.user ? body.user : 'default';
+  // 会话亲和：DSH 的 prompt_cache_key / session_id / x-session-affinity 都是同一个意思，
+  // 拿它把缓存分区 —— 同一个问题在不同会话里不应该互相顶掉（尤其是带个人上下文的回答）
+  const affinity = String(
+    body.prompt_cache_key ||
+      body.session_id ||
+      req.headers['x-session-affinity'] ||
+      req.headers['x-opencode-session'] ||
+      user,
+  ).slice(0, 120) || user;
+  if (!AFFINITY.has(affinity)) {
+    AFFINITY.add(affinity);
+    stats.affinity = AFFINITY.size;
+  }
   const st = CONVS.get(user) || {};
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const maxOut = Number(body.max_tokens || body.max_completion_tokens) || 0;
@@ -286,7 +319,7 @@ async function handleChat(req, res) {
   log('info', `chat → ${query.length} 字${wantStream ? '（流式）' : ''}${ps.matched ? `，与上次同前缀 ${ps.matched} 字（${Math.round(ps.ratio * 100)}%）` : ''}`);
 
   // 本地回答缓存：只缓存「没有工具 + 温度 ≤ 0.3」的问法；命中就不打上游
-  const cKey = hashKey(cacheKey({ model: body.model || MODEL_ID, messages: body.messages, tools, temperature: body.temperature }) + '|' + (st.conversationId || ''));
+  const cKey = hashKey(cacheKey({ model: body.model || MODEL_ID, messages: body.messages, tools, temperature: body.temperature }) + '|' + (st.conversationId || '') + '|' + affinity);
   const mayCache = cacheable({ tools, temperature: body.temperature, stream: wantStream });
   if (mayCache) {
     const hitCached = CACHE.get(cKey);
@@ -810,7 +843,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---- OpenAI 兼容
     if (p === '/v1/models') {
-      return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048 }] });
+      return json(res, 200, { object: 'list', data: [{ id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048, compat: COMPAT }] });
     }
     // 有些客户端会先 GET /v1/models/<id> 探模型；回了它就不用等超时再试
     if (p.startsWith('/v1/models/') && req.method === 'GET') {
@@ -818,7 +851,7 @@ const server = http.createServer(async (req, res) => {
       if (want !== MODEL_ID) {
         return json(res, 404, { error: { message: 'model not found: ' + want, type: 'invalid_request_error' } });
       }
-      return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048 });
+      return json(res, 200, { id: MODEL_ID, object: 'model', owned_by: 'haut', context_window: 32000, max_output_tokens: 2048, compat: COMPAT });
     }
     if (p === '/v1/chat/completions' && req.method === 'POST') {
       if (PROXY_KEY && (req.headers.authorization || '') !== 'Bearer ' + PROXY_KEY) {

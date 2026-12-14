@@ -368,7 +368,7 @@ const B = `http://127.0.0.1:${APP}`;
   const last = bodies.at(-1).body;
   ok(j.choices?.[0]?.message?.content === '你好', '非流式正文', JSON.stringify(j));
   ok(last.conversation_id === 'c1', '复用 conversation_id', JSON.stringify(last.conversation_id));
-  ok(last.query === '再说', '复用会话只发最后一条', JSON.stringify(last.query));
+  ok(last.query.includes('[用户]\n你好') && last.query.includes('再说'), '带历史时整轮渲染（不再只发最后一条）', JSON.stringify(last.query));
   ok(last.parent_message_id === 'm1', 'parent_message_id 接上', JSON.stringify(last.parent_message_id));
 }
 
@@ -483,6 +483,49 @@ const B = `http://127.0.0.1:${APP}`;
   const j = await (await fetch(B + '/v1/models')).json();
   const m = j.data?.[0] || {};
   ok(m.context_window > 0 && m.max_output_tokens > 0, '模型带 context_window/max_output_tokens', JSON.stringify(m));
+}
+
+// 13) 会话亲和：同一问题、不同会话 → 不互相吃缓存
+{
+  const ask = (sid) =>
+    fetch(B + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'haut-ai', stream: false, session_id: sid, messages: [{ role: 'user', content: 'AFFINITY_PROBE' }] }),
+    }).then((r) => r.json());
+  bodies = [];
+  await ask('sess-A');
+  await ask('sess-A');
+  await ask('sess-B');
+  const calls = bodies.filter((b) => String(b.body?.query || '').includes('AFFINITY_PROBE')).length;
+  ok(calls === 2, '同一会话第二次走缓存、换会话重新问上游', `上游被调用 ${calls} 次`);
+}
+
+// 14) assistant 的 reasoning_content 会回放成 [之前的思考]
+{
+  bodies = [];
+  await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'haut-ai',
+      stream: false,
+      messages: [
+        { role: 'user', content: '第一问' },
+        { role: 'assistant', content: '第一答', reasoning_content: 'THINK_9' },
+        { role: 'user', content: '第二问' },
+      ],
+    }),
+  });
+  const q = String(bodies.at(-1)?.body?.query || '');
+  ok(q.includes('[之前的思考]') && q.includes('THINK_9'), '思考回放进上下文', q.slice(-160));
+}
+
+// 15) /v1/models 声明 compat
+{
+  const j = await (await fetch(B + '/v1/models')).json();
+  const c = j.data?.[0]?.compat || {};
+  ok(c.tools === 'text-shim' && c.vision === false, 'compat 摆在模型上', JSON.stringify(c));
 }
 
 proc.kill();
