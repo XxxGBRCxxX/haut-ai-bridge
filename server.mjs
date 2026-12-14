@@ -40,6 +40,7 @@ const CFG = {
 /** 当前凭据（内存为准；启动时尝试从 .creds.json 恢复） */
 let cred = null; // { token, consoleToken, cookie, appCode, user, at }
 const CONVS = new Map(); // user -> { conversationId, parentMessageId }
+let TOOLS_WARNED = false; // tools 只警告一次：工大 AI 没有 function calling
 
 // ------------------------------------------------------------------ 日志
 const LOGS = [];

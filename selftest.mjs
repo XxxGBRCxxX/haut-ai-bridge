@@ -90,6 +90,34 @@ const B = `http://127.0.0.1:${APP}`;
   ok(bodies[0].headers.authorizationother === 'Bearer fake-web', '带上 authorizationother');
 }
 
+
+// 3b) 带 tools 不炸（工大 AI 不做函数调用，忽略就好）
+{
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer sk-any' },
+    body: JSON.stringify({
+      stream: false,
+      user: 'u-tools',
+      messages: [{ role: 'user', content: '你好' }],
+      tools: [{ type: 'function', function: { name: 'noop', parameters: { type: 'object' } } }],
+      tool_choice: 'auto',
+    }),
+  });
+  const j = await r.json().catch(() => ({}));
+  ok(r.status === 200, '带 tools 仍 200', String(r.status) + ' ' + JSON.stringify(j).slice(0, 120));
+  ok(j?.choices?.[0]?.message?.content === '你好', '带 tools 正文照回', JSON.stringify(j?.choices?.[0]?.message));
+}
+
+// 3c) /v1/models/<id>：对得上 200，对不上 404
+{
+  const a = await fetch(B + '/v1/models/haut-ai');
+  const aj = await a.json().catch(() => ({}));
+  ok(a.status === 200 && aj.id === 'haut-ai', '/v1/models/haut-ai', String(a.status));
+  const b = await fetch(B + '/v1/models/nope');
+  ok(b.status === 404, '/v1/models/nope 回 404', String(b.status));
+}
+
 // 4) 非流式 + 会话复用
 {
   const j = await (
