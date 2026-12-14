@@ -303,6 +303,18 @@ node selftest.mjs
 ## 许可
 
 MIT。仅供本人在自己账号下把学校 AI 接进自己的客户端用；票是个人凭证，别分享、别提交进仓库（`.gitignore` 已经挡住 `.creds.json`）。
+## 1.14.0（2026-12-14）
+
+**`/v1/responses` 有流式了**（上一版如实写着 non-stream，这一版补上）：
+
+- 事件序列：`response.created` → `response.in_progress` → `response.output_item.added` → `response.content_part.added` → N×`response.output_text.delta` → `response.output_text.done` → `response.content_part.done` → `response.output_item.done` → `response.completed`。
+- 做法：自转发到 `/v1/chat/completions` 的 SSE（带 `stream_options.include_usage`），逐块解析后翻译；`delta` 拼起来严格等于 `done.text`（自检钉住）。
+- **工具调用也有事件**：`response.output_item.added`（`item.type: "function_call"`）→ 若干 `response.function_call_arguments.delta` → `response.function_call_arguments.done` → `output_item.done`；`completed.output` 里按 OpenAI 的顺序带着这些 `function_call` 项。
+- 客户端断开时 `res.on('close')` 会 abort 掉内层请求，不让上游替一个没人听的连接继续算。
+- `compat.responses` 从 `non-stream` 改成 `stream-events`。
+
+自检 126 → **135 项**（事件顺序、delta 拼接等于 done.text、两个 function_call 的 added/done、completed.output 计数）。
+
 ## 1.13.0（2026-12-14）
 
 把上一版如实列出的三条「没做」逐条做掉两条、第三条说明为什么不装：

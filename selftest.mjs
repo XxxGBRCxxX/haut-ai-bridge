@@ -776,6 +776,58 @@ const B = `http://127.0.0.1:${APP}`;
   ok(r3.status === 400, '空 input 明确 400', String(r3.status));
 }
 
+
+// 27) /v1/responses 的流式事件
+{
+  const r = await fetch(B + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, input: '只回两个字：你好' }),
+  });
+  ok((r.headers.get('content-type') || '').includes('text/event-stream'), 'responses 流式用 SSE', String(r.status));
+  const text = await r.text();
+  const evs = text.split('\n\n').filter((b) => b.trim()).map((b) => {
+    const lines = b.split('\n');
+    const type = (lines.find((l) => l.startsWith('event:')) || '').slice(6).trim();
+    const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('');
+    let obj = null;
+    try { obj = JSON.parse(data); } catch {}
+    return { type, obj };
+  });
+  const types = evs.map((e) => e.type);
+  ok(types[0] === 'response.created', '第一件事是 response.created', types.slice(0, 3).join(','));
+  ok(types.includes('response.output_text.delta'), '有 output_text.delta', types.join(','));
+  ok(types.at(-1) === 'response.completed', '最后是 response.completed', types.at(-1));
+  const joined = evs.filter((e) => e.type === 'response.output_text.delta').map((e) => e.obj.delta).join('');
+  const done = evs.find((e) => e.type === 'response.output_text.done');
+  ok(joined.length > 0 && done && done.obj.text === joined, 'delta 拼起来等于 done.text', JSON.stringify(joined).slice(0, 40));
+  const completed = evs.at(-1).obj.response;
+  ok(completed.status === 'completed' && Array.isArray(completed.output), 'completed 里有完整 output');
+}
+
+
+// 28) responses 流式里的工具调用（function_call 事件）
+{
+  const tools = [{ type: 'function', function: { name: 'file_list', parameters: { type: 'object', properties: {} } } }];
+  const r = await fetch(B + '/v1/responses', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, input: 'TWOTOOLS', tools }),
+  });
+  const text = await r.text();
+  const evs = text.split('\n\n').filter((b) => b.trim()).map((b) => {
+    const type = (b.split('\n').find((l) => l.startsWith('event:')) || '').slice(6).trim();
+    const data = b.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('');
+    let obj = null;
+    try { obj = JSON.parse(data); } catch {}
+    return { type, obj };
+  });
+  const fnAdded = evs.filter((e) => e.type === 'response.output_item.added' && e.obj?.item?.type === 'function_call');
+  ok(fnAdded.length === 2, '两个 function_call item', String(fnAdded.length));
+  const argsDone = evs.filter((e) => e.type === 'response.function_call_arguments.done');
+  ok(argsDone.length === 2 && argsDone.every((e) => e.obj.arguments.includes('path')), '参数 done 事件带完整 arguments', argsDone.map((e) => e.obj.arguments).join('|'));
+  const completed = evs.at(-1).obj.response;
+  ok(completed.output.filter((o) => o.type === 'function_call').length === 2, 'completed.output 里有两个 function_call');
+}
+
 proc.kill();
 mock.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');

@@ -84,7 +84,7 @@ const COMPAT = {
   stop: 'non-stream',
   cors: true,
   legacy_completions: true,
-  responses: 'minimal(text+tool_calls, non-stream)',
+  responses: 'minimal(text+tool_calls, stream-events)',
   ignored_params: ['top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias', 'user(仅作缓存分区)'],
 };
 const stats = { requests: 0, compressed: 0, beforeSum: 0, afterSum: 0, promptTokens: 0, completionTokens: 0, estimated: 0, chat: 0, stream: 0, toolRounds: 0, cacheHits: 0, cacheMisses: 0, upstreamErrors: 0, rateLimited: 0, msSum: 0, msCount: 0, since: Date.now() };
@@ -1137,6 +1137,118 @@ const server = http.createServer(async (req, res) => {
         user: b.user,
         stop: b.stop,
       };
+      // 流式：把 chat 的 SSE 翻成 Responses 的事件流（delta/done/completed 一套都有）
+      if (b.stream) {
+        const ac = new AbortController();
+        res.once('close', () => { try { ac.abort(); } catch {} });
+        const inner = Object.assign({}, chatBody, { stream: true, stream_options: { include_usage: true } });
+        let up;
+        try {
+          up = await fetch('http://127.0.0.1:' + PORT + '/v1/chat/completions', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inner), signal: ac.signal,
+          });
+        } catch (e) {
+          return json(res, 502, { error: { message: 'responses 流式转发失败：' + e.message, type: 'upstream_error' } });
+        }
+        if (!up.ok) {
+          const t = await up.text().catch(() => '');
+          return json(res, up.status, { error: { message: 'responses 流式被拒：' + t.slice(0, 200), type: 'upstream_error' } });
+        }
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+        });
+        const rid2 = 'resp_' + Math.random().toString(36).slice(2, 12);
+        const itemId = 'msg_' + Math.random().toString(36).slice(2, 10);
+        const model2 = chatBody.model || MODEL_ID;
+        const createdAt = Math.floor(Date.now() / 1000);
+        const baseResp = () => ({ id: rid2, object: 'response', created_at: createdAt, model: model2, status: 'in_progress', output: [] });
+        const ev = (type, extra) => res.write('event: ' + type + '\ndata: ' + JSON.stringify(Object.assign({ type }, extra)) + '\n\n');
+        ev('response.created', { response: baseResp() });
+        ev('response.in_progress', { response: baseResp() });
+        let text = '';
+        let opened = false;
+        const openText = () => {
+          if (opened) return;
+          opened = true;
+          ev('response.output_item.added', { output_index: 0, item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
+          ev('response.content_part.added', { item_id: itemId, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+        };
+        const toolItems = new Map(); // index -> {id, name, args, output_index}
+        let usage2 = null;
+        let buf2 = '';
+        for await (const chunk of up.body) {
+          buf2 += Buffer.from(chunk).toString('utf8');
+          let nl;
+          while ((nl = buf2.indexOf('\n\n')) >= 0) {
+            const block = buf2.slice(0, nl);
+            buf2 = buf2.slice(nl + 2);
+            for (const line of block.split('\n')) {
+              if (!line.startsWith('data:')) continue;
+              const rawLine = line.slice(5).trim();
+              if (!rawLine || rawLine === '[DONE]') continue;
+              let o;
+              try { o = JSON.parse(rawLine); } catch { continue; }
+              if (o.usage) usage2 = o.usage;
+              const ch2 = o.choices?.[0];
+              if (!ch2) continue;
+              const d = ch2.delta || {};
+              if (typeof d.content === 'string' && d.content) {
+                openText();
+                text += d.content;
+                ev('response.output_text.delta', { item_id: itemId, output_index: 0, content_index: 0, delta: d.content });
+              }
+              if (Array.isArray(d.tool_calls)) {
+                for (const tc of d.tool_calls) {
+                  const idx = Number(tc.index) || 0;
+                  if (!toolItems.has(idx)) {
+                    const out = 1 + toolItems.size;
+                    toolItems.set(idx, { id: tc.id || 'call_' + Math.random().toString(36).slice(2, 8), name: tc.function?.name || '', args: '', output_index: out });
+                    ev('response.output_item.added', { output_index: out, item: { id: toolItems.get(idx).id, type: 'function_call', status: 'in_progress', name: toolItems.get(idx).name, arguments: '', call_id: toolItems.get(idx).id } });
+                  }
+                  const it = toolItems.get(idx);
+                  if (tc.function?.name && !it.name) it.name = tc.function.name;
+                  if (tc.function?.arguments) {
+                    it.args += tc.function.arguments;
+                    ev('response.function_call_arguments.delta', { item_id: it.id, output_index: it.output_index, delta: tc.function.arguments });
+                  }
+                }
+              }
+            }
+          }
+        }
+        const out = [];
+        if (opened) {
+          ev('response.output_text.done', { item_id: itemId, output_index: 0, content_index: 0, text });
+          ev('response.content_part.done', { item_id: itemId, output_index: 0, content_index: 0, part: { type: 'output_text', text, annotations: [] } });
+          const msgItem = { id: itemId, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] };
+          ev('response.output_item.done', { output_index: 0, item: msgItem });
+          out.push(msgItem);
+        }
+        for (const it of toolItems.values()) {
+          ev('response.function_call_arguments.done', { item_id: it.id, output_index: it.output_index, arguments: it.args });
+          const fnItem = { id: it.id, type: 'function_call', status: 'completed', name: it.name, arguments: it.args, call_id: it.id };
+          ev('response.output_item.done', { output_index: it.output_index, item: fnItem });
+          out.push(fnItem);
+        }
+        const finalResp = {
+          id: rid2, object: 'response', created_at: createdAt, model: model2,
+          status: 'completed',
+          output: out,
+          output_text: text,
+          usage: {
+            input_tokens: usage2?.prompt_tokens || 0,
+            output_tokens: usage2?.completion_tokens || 0,
+            total_tokens: usage2?.total_tokens || 0,
+          },
+        };
+        ev('response.completed', { response: finalResp });
+        res.end();
+        return;
+      }
+
       const self = await fetch('http://127.0.0.1:' + PORT + '/v1/chat/completions', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(chatBody),
       });
