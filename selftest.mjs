@@ -41,6 +41,14 @@ const mock = http.createServer(async (req, res) => {
     res.end();
     return;
   }
+  if (q.includes('BAREJSON')) {
+    // 截图里的第二种：光秃秃的 JSON，没有 ``` 围栏
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '先看一下当前目录里有什么，避免覆盖已有文件。\n' });
+    send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '{"tool_calls":[{"tool":"working_directory","arguments":{}},{"tool":"read","arguments":{"path":".","limit":50}}]}' });
+    send({ event: 'message_end', conversation_id: 'c1', message_id: 'm1' });
+    res.end();
+    return;
+  }
   if (q.includes('LEAKME')) {
     // 先吐正文，再吐一个 ```json 围栏——正文里的围栏不能被当成内容送出去
     send({ event: 'message', conversation_id: 'c1', message_id: 'm1', answer: '好的，我先看一下目录。\n```json\n' });
@@ -987,6 +995,22 @@ for (const p of ['/v1/embeddings', '/v1/audio/speech', '/v1/images/generations']
   const chunks = t.split('\n\n').filter((x) => x.startsWith('data: {')).map((x) => JSON.parse(x.slice(6)));
   const content = chunks.map((c) => c.choices?.[0]?.delta?.content || '').join('');
   ok(content.includes('console.log(1)') && content.trim().endsWith('就这样。'), '非工具的代码块原样留在正文', JSON.stringify(content));
+}
+
+
+// 39) 光秃秃的 JSON（没有围栏）也不能漏进正文
+{
+  const tools = [{ type: 'function', function: { name: 'working_directory', parameters: { type: 'object', properties: {} } } }];
+  const r = await fetch(B + '/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'haut-ai', stream: true, messages: [{ role: 'user', content: 'BAREJSON' }], tools }),
+  });
+  const t = await r.text();
+  const chunks = t.split('\n\n').filter((x) => x.startsWith('data: {')).map((x) => JSON.parse(x.slice(6)));
+  const content = chunks.map((c) => c.choices?.[0]?.delta?.content || '').join('');
+  const idx = new Set(chunks.flatMap((c) => c.choices?.[0]?.delta?.tool_calls || []).map((c) => c.index));
+  ok(!content.includes('"tool_calls"') && !content.includes('working_directory'), '裸 JSON 没进正文', JSON.stringify(content));
+  ok(idx.size === 2, '两个工具调用都发出去了', String(idx.size));
 }
 
 proc.kill();

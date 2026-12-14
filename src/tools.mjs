@@ -400,18 +400,54 @@ export function makeFenceBuffer() {
   let hold = false;
   let pending = '';
   const segs = []; // 按出现顺序记，收尾时才知道哪段该留、哪段该丢
+  // 光秃秃的 JSON（没有 ``` 围栏）也要扣：它从行首的 { 开始，括号没配平就算没收完
+  const bareJsonAt = (t) => {
+    const nl = t.lastIndexOf('\n');
+    const start = nl + 1;
+    const line = t.slice(start);
+    if (!/^\s*\{/.test(line)) return -1;
+    // 整行一次到齐（括号已配平）也要扣：只要长得像工具调用
+    if (/^\s*\{\s*"(tool|tool_calls|name|function)"/.test(line)) return start;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = line.indexOf('{'); i < line.length; i += 1) {
+      const ch = line[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') depth -= 1;
+    }
+    return depth > 0 || inStr ? start : -1;
+  };
   return {
     push(piece) {
       let out = '';
       pending += String(piece || '');
       for (;;) {
         const i = pending.indexOf('```');
-        if (i === -1) {
+        const j = i === -1 ? bareJsonAt(pending) : -1;
+        if (i === -1 && j === -1) {
           if (pending) {
             if (hold) segs.push({ kind: 'text', s: pending });
             else out += pending;
             pending = '';
           }
+          break;
+        }
+        if (j !== -1 && (i === -1 || j < i)) {
+          const seg = pending.slice(0, j);
+          if (seg) {
+            if (hold) segs.push({ kind: 'text', s: seg });
+            else out += seg;
+          }
+          pending = pending.slice(j);
+          hold = true;
           break;
         }
         const headText = pending.slice(0, i);
@@ -436,8 +472,10 @@ export function makeFenceBuffer() {
       const tail = pending;
       pending = '';
       if (tail) segs.push({ kind: 'text', s: tail });
-      const kept = segs.filter((x) => x.kind === 'text' || !parseToolCall(x.s)).map((x) => x.s).join('');
-      const dropped = segs.filter((x) => x.kind === 'fence' && !!parseToolCall(x.s)).length;
+      // 只要这段能解成工具调用，不管它是围栏还是光秃秃的 JSON，都别进正文
+      const isCall = (x) => !!parseToolCall(x.s);
+      const kept = segs.filter((x) => !isCall(x)).map((x) => x.s).join('');
+      const dropped = segs.filter(isCall).length;
       segs.length = 0;
       return { kept, dropped };
     },
