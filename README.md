@@ -4,9 +4,9 @@
 
 > 本项目已转为闭源分发，仓库仅保留下载链接与使用说明。
 
-## 下载最新版（1.32.0，Windows x64 免安装）
+## 下载（最新版直链）最新版（1.32.0，Windows x64 免安装）
 
-- [haut-ai-bridge-1.32.0-win64.zip](https://github.com/XxxGBRCxxX/haut-ai-bridge/releases/download/v1.32.0/haut-ai-bridge-1.32.0-win64.zip)
+- [haut-ai-bridge-1.32.0-win64.zip](https://github.com/XxxGBRCxxX/haut-ai-bridge/raw/main/versions/haut-ai-bridge-1.32.0-win64.zip)
 - 大小：39864663 字节（约 38.0 MB）
 - SHA-256：`479df7168ea339578db4db08e47359f303f730901fc6bceb6aa4183c6c0f8d5f`
 
